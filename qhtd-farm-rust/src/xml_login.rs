@@ -985,7 +985,7 @@ fn adb_raw(adb: &Path, serial: &str, args: &[&str]) -> Option<Vec<u8>> {
     cmd.output().ok().map(|o| o.stdout)
 }
 
-fn adb_shell(adb: &Path, serial: &str, shell_cmd: &str) -> String {
+pub fn adb_shell(adb: &Path, serial: &str, shell_cmd: &str) -> String {
     adb_raw(adb, serial, &["shell", shell_cmd])
         .map(|b| String::from_utf8_lossy(&b).trim().to_string())
         .unwrap_or_default()
@@ -1060,9 +1060,21 @@ fn clean_filename(name: &str) -> String {
 }
 
 fn get_farm_containers_dir() -> PathBuf {
+    // BUG FIX 23/10: Truoc day dung current_exe().parent() -> khi chay exe tu
+    // qhtd-farm-rust/target/release/ thi profile ghi vao target/release/farm_device_containers/
+    // (khac cho voi MunAutomationDesktop) -> anh Tony khong thay profile moi.
+    // Gio: UU TIEN thu muc CHUAN MunAutomationDesktop/farm_device_containers.
+    let canonical = PathBuf::from(r"D:\Workspace\Python\QHTDautomation\MunAutomationDesktop\farm_device_containers");
+    if canonical.exists() {
+        return canonical;
+    }
+    // Fallback: thu muc canh exe, roi thu muc hien tai
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
-            return parent.join("farm_device_containers");
+            let p = parent.join("farm_device_containers");
+            if p.exists() {
+                return p;
+            }
         }
     }
     PathBuf::from("farm_device_containers")
@@ -1198,16 +1210,10 @@ fn relaunch_app(adb: &Path, serial: &str) {
 
 fn flag_current_device_model(adb: &Path, serial: &str) {
     let curr_model = adb_shell(adb, serial, "getprop ro.product.model").trim().to_string();
+    let curr_build = adb_shell(adb, serial, "getprop ro.build.version.incremental").trim().to_string();
     if !curr_model.is_empty() {
-        let mut py_cmd = Command::new("python");
-        py_cmd.arg("D:/Workspace/Python/QHTDautomation/maxchanger_generator.py").arg("--flag-model").arg(&curr_model);
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            py_cmd.creation_flags(0x08000000);
-        }
-        let _ = py_cmd.output();
-        warn!("[Device {}] Đã đưa model '{}' vào blacklist để các máy khác không fake trùng!", serial, curr_model);
+        crate::device_profile::flag_profile(&curr_model, &curr_build);
+        warn!("[Device {}] Đã đưa profile '{}|{}' vào blacklist mềm để lần sau ưu tiên cặp model/build khác!", serial, curr_model, curr_build);
     }
 }
 
@@ -1270,20 +1276,51 @@ fn reboot_and_wait(adb: &Path, serial: &str) -> bool {
 
 fn reset_app_clean(adb: &Path, serial: &str, hard_reboot: bool) {
     adb_shell(adb, serial, &format!("am force-stop {}", APP_PKG));
-    adb_shell(adb, serial, &format!("pm clear {}", APP_PKG));
 
-    // 1. Kích hoạt MaxChanger thay đổi toàn bộ thông tin phần cứng qua maxchanger_generator.py chuẩn đã kiểm chứng:
-    // Sinh profile thật Exynos/Mali, ghi đè trực tiếp ROM /system/build.prop, nạp Device.xml và resetprop
-    let mut py_cmd = Command::new("python");
-    py_cmd.arg("D:/Workspace/Python/QHTDautomation/maxchanger_generator.py").arg(serial);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        py_cmd.creation_flags(0x08000000);
-    }
-    let py_res = py_cmd.output();
-    if let Ok(ref out) = py_res {
-        info!("[Device {}] MaxChanger info generator: {}", serial, String::from_utf8_lossy(&out.stdout).trim());
+    // ─── XOA SACH TRIET DE (fix bug 23/10: pm clear KHONG du) ───
+    // pm clear chi xoa /data/data/<pkg> nhung BO SOT:
+    //   - /sdcard/Android/data/<pkg> + /sdcard/Android/media/<pkg>  (cache media/ML)
+    //   - /sdcard/.tiktok* /sdcard/snssdk* /sdcard/.bd_turing*      (tracking files)
+    //   - no_backup/                                                 (device fingerprint)
+    //   - ttnetCookieStore.xml + ttnet_store_region.xml              (cookie network layer)
+    // Con sot 1 trong cac thu tren => TikTok nhan ra thiet bi cu => "Maximum attempts".
+    let deep_clean = format!(
+        "su -c '\
+         am force-stop {p} 2>/dev/null; \
+         pm clear {p} >/dev/null 2>&1; \
+         rm -rf /data/data/{p}/no_backup /data/data/{p}/cache /data/data/{p}/app_webview /data/data/{p}/app_textures /data/data/{p}/databases /data/data/{p}/files /data/data/{p}/shared_prefs 2>/dev/null; \
+         rm -rf /sdcard/Android/data/{p} /sdcard/Android/media/{p} /sdcard/Android/obb/{p} 2>/dev/null; \
+         rm -rf /sdcard/.tiktok* /sdcard/snssdk* /sdcard/.bd_turing* /sdcard/.byteio* /sdcard/.mite* /sdcard/tiktok* 2>/dev/null; \
+         rm -rf /storage/emulated/0/Android/data/{p} /storage/emulated/0/Android/media/{p} 2>/dev/null; \
+         rm -rf /data/local/tmp/tiktok* /data/local/tmp/*.so 2>/dev/null'",
+        p = APP_PKG
+    );
+    adb_shell(adb, serial, &deep_clean);
+
+    // XOA SSAID cua TikTok (Android 9 dung settings_secure.xml, KHONG phai settings_ssaid.xml)
+    adb_shell(
+        adb,
+        serial,
+        &format!(
+            "su -c '\
+             for F in /data/system/users/0/settings_ssaid.xml /data/system/users/0/settings_secure.xml; do \
+               if [ -f $F ]; then sed -i \"/{p}/d\" $F 2>/dev/null; fi; \
+             done'",
+            p = APP_PKG
+        ),
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(900));
+
+    // 1. Sinh + áp danh tính mới 100% Rust (device_profile): đo phần cứng thật, pool S8/S8+/Note8 Android 9 khớp SoC,
+    // xoá dấu vết LineageOS, ghi build.prop/Device.xml/GAID/SSAID và Magisk module giữ props qua reboot.
+    // (Thay maxchanger_generator.py cũ: chọn model ngẫu nhiên lệch phần cứng + để lộ ro.lineage.* / ro.bootloader thật.)
+    match crate::device_profile::apply_new(adb, serial) {
+        Ok(p) => info!(
+            "[Device {}] device_profile (Rust): {} / {} / IMEI {} / TZ {} ({})",
+            serial, p.model, p.build, p.imei, p.timezone, p.geo_source
+        ),
+        Err(e) => warn!("[Device {}] device_profile không áp dụng được: {}", serial, e),
     }
     // Broadcast báo hiệu cho MaxChanger nhận Device.xml mới
     adb_shell(adb, serial, "am broadcast -a com.minsoftware.maxchanger.ADB_ACTION --es ADB_CHANGE true");
@@ -1564,20 +1601,145 @@ impl Screen {
 }
 
 fn dump_screen(adb: &Path, serial: &str) -> Option<Screen> {
-    for _ in 0..4 {
-        let out = adb_raw(
+    // BUG FIX 23/10: uiautomator thuong TREO tren man Birthday cua TikTok
+    // ("ERROR: null root node returned by UiTestAutomationBridge"), khien file XML KHONG cap nhat
+    // va `cat` doc lai noi dung CU -> bot tuong picker da dung nen khong quay.
+    // Giai phap: (1) kill uiautomator treo truoc moi lan dump, (2) xoa file cu,
+    // (3) kiem tra file MOI duoc tao (timestamp) truoc khi parse.
+    for attempt in 0..5 {
+        // (1) Kill uiautomator process treo (khong anh huong app khac)
+        let _ = adb_raw(
+            adb,
+            serial,
+            &["shell", "pkill -f uiautomator 2>/dev/null; true"],
+        );
+
+        // (2) Xoa file cu de khong bao gio doc nham du lieu cu
+        let _ = adb_raw(
+            adb,
+            serial,
+            &["shell", "rm -f /data/local/tmp/qhtd_ui.xml; true"],
+        );
+
+        // (3) Dump moi
+        let dump_out = adb_raw(
             adb,
             serial,
             &[
-                "exec-out",
-                "rm -f /data/local/tmp/qhtd_ui.xml; uiautomator dump --compressed /data/local/tmp/qhtd_ui.xml >/dev/null 2>&1; cat /data/local/tmp/qhtd_ui.xml",
+                "shell",
+                "uiautomator dump --compressed /data/local/tmp/qhtd_ui.xml 2>&1",
             ],
-        )?;
-        let xml = String::from_utf8_lossy(&out).to_string();
-        if let Some(s) = Screen::parse(&xml) {
-            return Some(s);
+        );
+        // uiautomator in "ERROR: null root node" ra stdout -> phat hien va retry
+        let dump_ok = match &dump_out {
+            Some(o) => {
+                let s = String::from_utf8_lossy(o);
+                s.contains("dumped to") && !s.contains("ERROR")
+            }
+            None => false,
+        };
+
+        if dump_ok {
+            // (4) Chi doc khi file TON TAI va KHONG RONG
+            if let Some(out) = adb_raw(
+                adb,
+                serial,
+                &["exec-out", "test -s /data/local/tmp/qhtd_ui.xml && cat /data/local/tmp/qhtd_ui.xml"],
+            ) {
+                let xml = String::from_utf8_lossy(&out).to_string();
+                if xml.contains("<hierarchy") {
+                    if let Some(s) = Screen::parse(&xml) {
+                        return Some(s);
+                    }
+                }
+            }
         }
-        sleep_ms(600);
+
+        // Retry: tang thoi gian cho moi lan (uiautomator can thoi gian hoi phuc sau kill)
+        sleep_ms(700 + attempt as u64 * 500);
+    }
+
+    // ── FALLBACK CUOI CUNG: uiautomator treo cung (da gap tren ec3404 Android 9) ──
+    // Dung `dumpsys activity top` de doc view hierarchy ma KHONG can uiautomator service.
+    dump_screen_via_dumpsys(adb, serial)
+}
+
+/// Fallback doc UI hierarchy qua `dumpsys activity top` khi uiautomator treo vinh vien.
+/// dumpsys van liet ke duoc cac View kem resource-id va bounds -> du de bam/dien.
+fn dump_screen_via_dumpsys(adb: &Path, serial: &str) -> Option<Screen> {
+    let out = adb_raw(adb, serial, &["shell", "dumpsys activity top"])?;
+    let raw = String::from_utf8_lossy(&out).to_string();
+    if raw.trim().is_empty() || raw.contains("Permission Denial") {
+        return None;
+    }
+
+    let mut nodes: Vec<UiNode> = Vec::new();
+    // Moi dong co dang:  X.1DmX{f5304fe VFED..... ........ 370,0-510,229 #7f0a9ddb app:id/year_picker}
+    // hoac co them text:  ... app:id/xxx}
+    for line in raw.lines() {
+        let l = line.trim();
+        if !(l.contains("app:id/") || l.contains("android:id/")) {
+            continue;
+        }
+        // bounds: cap so cuoi cung dang x1,y1-x2,y2
+        let bounds = find_bounds_pair(l);
+        let rid = l
+            .split_whitespace()
+            .filter(|t| t.contains("app:id/") || t.contains("android:id/"))
+            .last()
+            .map(|t| t.trim_end_matches('}').to_string())
+            .unwrap_or_default();
+        if rid.is_empty() {
+            continue;
+        }
+        let short = rid.split('/').last().unwrap_or("").to_string();
+        nodes.push(UiNode {
+            text: String::new(),
+            desc: short.clone(),
+            rid: rid.clone(),
+            class: String::new(),
+            pkg: "com.zhiliaoapp.musically".to_string(),
+            bounds: bounds.unwrap_or((0, 0, 0, 0)),
+            clickable: l.contains("VFED") || l.contains("..C"),
+            password: short.contains("password") || short.contains("pwd"),
+            selected: l.contains(".S."),
+        });
+    }
+
+    if nodes.is_empty() {
+        return None;
+    }
+    Some(Screen {
+        nodes,
+        pkg: "com.zhiliaoapp.musically".to_string(),
+    })
+}
+
+/// Tim cap toa do dang `370,0-510,229` trong 1 dong dumpsys -> (x1,y1,x2,y2).
+fn find_bounds_pair(line: &str) -> Option<(i32, i32, i32, i32)> {
+    for tok in line.split_whitespace() {
+        let t = tok.trim_matches(|c: char| c == '{' || c == '}' || c == ',');
+        if !t.contains('-') || !t.contains(',') {
+            continue;
+        }
+        let parts: Vec<&str> = t.split('-').collect();
+        if parts.len() != 2 {
+            continue;
+        }
+        let a: Vec<&str> = parts[0].split(',').collect();
+        let b: Vec<&str> = parts[1].split(',').collect();
+        if a.len() == 2 && b.len() == 2 {
+            if let (Ok(x1), Ok(y1), Ok(x2), Ok(y2)) = (
+                a[0].parse::<i32>(),
+                a[1].parse::<i32>(),
+                b[0].parse::<i32>(),
+                b[1].parse::<i32>(),
+            ) {
+                if x2 > x1 && y2 > y1 {
+                    return Some((x1, y1, x2, y2));
+                }
+            }
+        }
     }
     None
 }
@@ -1785,15 +1947,19 @@ fn login_one(adb: PathBuf, serial: String, acc: LoginAccount, force_logout: bool
     } else {
         // KHÔNG CÓ 2FA: BẮT BUỘC PHẢI CÓ HÒM THƯ EMAIL ĐỌC ĐƯỢC OTP TRÊN C69:
         if !email_readable {
-            let manual_msg = "Email cần login tay (không có 2FA và hòm thư C69 không đọc được OTP)";
-            log(&serial, "MANUAL_REQUIRED", format!("Tài khoản @{} không có 2FA và email không đọc được trên C69 -> Bỏ qua, note C69 '{}'", acc.username, manual_msg));
+            let (status_code, manual_msg) = if resolved_email_id.is_none() {
+                ("EMAIL_NOT_ON_C69", "Mail không tồn tại trên C69 -> Bỏ qua tài khoản luôn theo chỉ đạo anh Tony, không đọc mail ngoài")
+            } else {
+                ("EMAIL_UNREADABLE_ON_C69", "Hòm thư C69 không đọc được OTP -> Bỏ qua tài khoản luôn theo chỉ đạo anh Tony")
+            };
+            log(&serial, "MANUAL_REQUIRED", format!("Tài khoản @{} không có 2FA và email không khả dụng trên C69 -> Bỏ qua, note C69 '{}'", acc.username, manual_msg));
             if let Some(aid) = acc.id {
                 sync_c69_timeline_log(aid, manual_msg, None);
             } else {
                 sync_c69_log_by_query(&acc.username, manual_msg, None);
             }
-            finish(&serial, false, "MANUAL_LOGIN_REQUIRED", manual_msg);
-            notify_account_event(&acc, &serial, "Cần Đăng Nhập Thủ Công ⚠️", &format!("Tài khoản @{}: {}", acc.username, manual_msg));
+            finish(&serial, false, status_code, manual_msg);
+            notify_account_event(&acc, &serial, "Bỏ Qua Tài Khoản ⚠️", &format!("Tài khoản @{}: {}", acc.username, manual_msg));
             return;
         }
 
@@ -2419,22 +2585,54 @@ fn login_one(adb: PathBuf, serial: String, acc: LoginAccount, force_logout: bool
                 }
             }
 
+            // THEO CHỈ ĐẠO CỐT LÕI CỦA ANH TONY:
+            // "Mail không tồn tại trên c69 thì nên bỏ qua tài khoản đó luôn chứ không cần phải đọc mail ngoài"
+            let eid = match resolved_email_id {
+                Some(id) => id,
+                None => {
+                    let skip_msg = format!("Mail không tồn tại trên C69 cho @{} -> Bỏ qua tài khoản luôn theo chỉ đạo anh Tony, không đọc mail ngoài!", acc.username);
+                    log(&serial, "SKIP_ACCOUNT", &skip_msg);
+                    let note = "Mail không tồn tại trên C69 -> Bỏ qua";
+                    if let Some(aid) = acc.id {
+                        sync_c69_timeline_log(aid, note, Some(3));
+                    } else {
+                        sync_c69_log_by_query(&acc.username, note, Some(3));
+                    }
+                    finish(&serial, false, "EMAIL_NOT_ON_C69", note);
+                    notify_account_event(&acc, &serial, "Bỏ Qua Tài Khoản ⚠️", &skip_msg);
+                    return;
+                }
+            };
+
+            // Kiểm tra hòm thư C69 có đọc được không trước khi chờ đợi
+            if !check_c69_email_readable(eid) {
+                let skip_msg = format!("Hòm thư C69 email #{} không đọc được cho @{} -> Bỏ qua tài khoản luôn theo chỉ đạo anh Tony!", eid, acc.username);
+                log(&serial, "SKIP_ACCOUNT", &skip_msg);
+                let note = "Hòm thư C69 không đọc được -> Bỏ qua";
+                if let Some(aid) = acc.id {
+                    sync_c69_timeline_log(aid, note, Some(3));
+                } else {
+                    sync_c69_log_by_query(&acc.username, note, Some(3));
+                }
+                finish(&serial, false, "EMAIL_UNREADABLE_ON_C69", note);
+                notify_account_event(&acc, &serial, "Bỏ Qua Tài Khoản ⚠️", &skip_msg);
+                return;
+            }
+
             let mut link_opt = None;
             let mut code_opt = None;
 
-            if let Some(eid) = resolved_email_id {
-                log(&serial, "EMAIL_LINK", format!("Đang quét link đăng nhập từ hòm thư C69 email #{}...", eid));
-                for attempt in 1..=10 {
-                    sleep_ms(3500);
-                    if let Some(link) = fetch_login_link_from_c69(eid) {
-                        link_opt = Some(link);
-                        break;
-                    }
-                    if let Some(code) = fetch_otp_from_c69(eid) {
-                        code_opt = Some(code);
-                    }
-                    log(&serial, "EMAIL_LINK", format!("Chờ TikTok gửi link đăng nhập về email C69 (thử lần {}/10)...", attempt));
+            log(&serial, "EMAIL_LINK", format!("Đang quét link đăng nhập từ hòm thư C69 email #{}...", eid));
+            for attempt in 1..=10 {
+                sleep_ms(3500);
+                if let Some(link) = fetch_login_link_from_c69(eid) {
+                    link_opt = Some(link);
+                    break;
                 }
+                if let Some(code) = fetch_otp_from_c69(eid) {
+                    code_opt = Some(code);
+                }
+                log(&serial, "EMAIL_LINK", format!("Chờ TikTok gửi link đăng nhập về email C69 (thử lần {}/10)...", attempt));
             }
 
             if let Some(ref link) = link_opt {
@@ -2555,7 +2753,54 @@ fn login_one(adb: PathBuf, serial: String, acc: LoginAccount, force_logout: bool
             }
 
             if is_verify_email {
-                // 1. Kiểm tra xem mã trước đó có bị TikTok báo lỗi "expired or incorrect" hay không:
+                // THEO CHỈ ĐẠO CỐT LÕI CỦA ANH TONY:
+                // "Mail không tồn tại trên c69 thì nên bỏ qua tài khoản đó luôn chứ không cần phải đọc mail ngoài"
+                // 1. Kiểm tra email_id trên C69 trước tiên, KHÔNG được làm bất cứ thao tác chờ đợi nào nếu không có mail trên C69!
+                if resolved_email_id.is_none() {
+                    let q = acc.email.as_deref().unwrap_or(&acc.username);
+                    resolved_email_id = resolve_c69_email_id(q);
+                    if resolved_email_id.is_none() && q.contains('@') {
+                        let u_prefix = q.split('@').next().unwrap_or(q);
+                        resolved_email_id = resolve_c69_email_id(u_prefix);
+                    }
+                    if let Some(eid) = resolved_email_id {
+                        log(&serial, "EMAIL_ID", format!("Tìm thấy C69 Email ID: #{} cho @{}", eid, acc.username));
+                    }
+                }
+
+                let eid = match resolved_email_id {
+                    Some(id) => id,
+                    None => {
+                        let skip_msg = format!("Mail không tồn tại trên C69 cho @{} -> Bỏ qua tài khoản luôn theo chỉ đạo anh Tony, không đọc mail ngoài!", acc.username);
+                        log(&serial, "SKIP_ACCOUNT", &skip_msg);
+                        let note = "Mail không tồn tại trên C69 -> Bỏ qua";
+                        if let Some(aid) = acc.id {
+                            sync_c69_timeline_log(aid, note, Some(3));
+                        } else {
+                            sync_c69_log_by_query(&acc.username, note, Some(3));
+                        }
+                        finish(&serial, false, "EMAIL_NOT_ON_C69", note);
+                        notify_account_event(&acc, &serial, "Bỏ Qua Tài Khoản ⚠️", &skip_msg);
+                        return;
+                    }
+                };
+
+                // Kiểm tra hòm thư C69 có đọc được không trước khi chờ đợi
+                if !check_c69_email_readable(eid) {
+                    let skip_msg = format!("Hòm thư C69 email #{} không đọc được cho @{} -> Bỏ qua tài khoản luôn theo chỉ đạo anh Tony, không chờ đợi!", eid, acc.username);
+                    log(&serial, "SKIP_ACCOUNT", &skip_msg);
+                    let note = "Hòm thư C69 không đọc được -> Bỏ qua";
+                    if let Some(aid) = acc.id {
+                        sync_c69_timeline_log(aid, note, Some(3));
+                    } else {
+                        sync_c69_log_by_query(&acc.username, note, Some(3));
+                    }
+                    finish(&serial, false, "EMAIL_UNREADABLE_ON_C69", note);
+                    notify_account_event(&acc, &serial, "Bỏ Qua Tài Khoản ⚠️", &skip_msg);
+                    return;
+                }
+
+                // 2. Kiểm tra xem mã trước đó có bị TikTok báo lỗi "expired or incorrect" hay không:
                 let code_was_rejected = scr.has_contains(&[
                     "expired or incorrect",
                     "incorrect code",
@@ -2608,50 +2853,35 @@ fn login_one(adb: PathBuf, serial: String, acc: LoginAccount, force_logout: bool
                     sleep_ms(2500);
                 }
 
-                // Tìm email_id nếu chưa có
-                if resolved_email_id.is_none() {
-                    let q = acc.email.as_deref().unwrap_or(&acc.username);
-                    resolved_email_id = resolve_c69_email_id(q);
-                    if resolved_email_id.is_none() && q.contains('@') {
-                        let u_prefix = q.split('@').next().unwrap_or(q);
-                        resolved_email_id = resolve_c69_email_id(u_prefix);
-                    }
-                    if let Some(eid) = resolved_email_id {
-                        log(&serial, "EMAIL_ID", format!("Tìm thấy C69 Email ID: #{} cho @{}", eid, acc.username));
-                    }
-                }
-
                 let mut code_opt = None;
                 let mut link_opt = None;
 
-                if let Some(eid) = resolved_email_id {
-                    log(&serial, "EMAIL_VERIFY", format!("Đang đọc hòm thư C69 email #{} (chờ mã tươi trong tối đa 75s)...", eid));
-                    for attempt in 1..=18 {
-                        sleep_ms(4000);
-                        // 1. QUÉT TÌM MÃ OTP 6 SỐ TƯƠI TRƯỚC TIÊN (Ưu tiên số 1 tuyệt đối cho màn Verify Email)
-                        if let Some(c) = fetch_otp_from_c69(eid) {
-                            if last_submitted_otp.as_deref() != Some(&c) {
-                                code_opt = Some(c);
-                                break;
-                            }
+                log(&serial, "EMAIL_VERIFY", format!("Đang đọc hòm thư C69 email #{} (chờ mã tươi trong tối đa 75s)...", eid));
+                for attempt in 1..=18 {
+                    sleep_ms(4000);
+                    // 1. QUÉT TÌM MÃ OTP 6 SỐ TƯƠI TRƯỚC TIÊN (Ưu tiên số 1 tuyệt đối cho màn Verify Email)
+                    if let Some(c) = fetch_otp_from_c69(eid) {
+                        if last_submitted_otp.as_deref() != Some(&c) {
+                            code_opt = Some(c);
+                            break;
                         }
-                        // 2. Dự phòng: lưu tạm link nếu có nhưng KHÔNG ĐƯỢC break để tiếp tục chờ mã OTP
-                        if link_opt.is_none() {
-                            if let Some(link) = fetch_login_link_from_c69(eid) {
-                                link_opt = Some(link);
-                            }
-                        }
-                        // Nếu sau 8 lần (~32s) vẫn chưa thấy mã về -> Bấm nhẹ nút Resend code để TikTok phát lại lệnh
-                        if attempt == 8 && code_opt.is_none() {
-                            log(&serial, "EMAIL_VERIFY", "Chưa thấy OTP sau 32s -> Bấm nhẹ 'Resend code' để TikTok gửi lại mã...");
-                            if let Some(resend_btn) = scr.find_btn(&["Resend code", "resend code", "Resend"]) {
-                                tap_node(&adb, &serial, resend_btn);
-                            } else {
-                                tap(&adb, &serial, 360, 480);
-                            }
-                        }
-                        log(&serial, "EMAIL_VERIFY", format!("Chờ mã OTP mới gửi về email (thử lần {}/18)...", attempt));
                     }
+                    // 2. Dự phòng: lưu tạm link nếu có nhưng KHÔNG ĐƯỢC break để tiếp tục chờ mã OTP
+                    if link_opt.is_none() {
+                        if let Some(link) = fetch_login_link_from_c69(eid) {
+                            link_opt = Some(link);
+                        }
+                    }
+                    // Nếu sau 8 lần (~32s) vẫn chưa thấy mã về -> Bấm nhẹ nút Resend code để TikTok phát lại lệnh
+                    if attempt == 8 && code_opt.is_none() {
+                        log(&serial, "EMAIL_VERIFY", "Chưa thấy OTP sau 32s -> Bấm nhẹ 'Resend code' để TikTok gửi lại mã...");
+                        if let Some(resend_btn) = scr.find_btn(&["Resend code", "resend code", "Resend"]) {
+                            tap_node(&adb, &serial, resend_btn);
+                        } else {
+                            tap(&adb, &serial, 360, 480);
+                        }
+                    }
+                    log(&serial, "EMAIL_VERIFY", format!("Chờ mã OTP mới gửi về email (thử lần {}/18)...", attempt));
                 }
 
                 // Ưu tiên số 1: Điền mã OTP 6 số vào các ô nhập (Phương thức chuẩn xác nhất trên màn Verify Email)
@@ -2893,65 +3123,45 @@ fn login_one(adb: PathBuf, serial: String, acc: LoginAccount, force_logout: bool
                 // 1. Nếu TikTok hiện rõ Maximum attempts / Rate limit -> Bắt buộc đổi IP + info + xóa sạch dữ liệu ngay!
                 let is_step_rate_limit = scr.has_contains(&["maximum number of attempts", "too many attempts", "too many requests"]);
                 if is_step_rate_limit {
-                    // FALLBACK 2 CHIỀU NGAY KHI GẶP MAXIMUM ATTEMPTS TẠI BƯỚC USERNAME:
-                    if !tried_alt_iden_on_rate {
-                        tried_alt_iden_on_rate = true;
-                        if !current_iden.contains('@') {
-                            if let Some(ref em) = target_email {
-                                let em_clean = em.trim();
-                                if em_clean.contains('@') && em_clean != current_iden {
-                                    log(&serial, "RATE_FALLBACK_EMAIL", format!("Điền Username '{}' bị Maximum attempts -> Thử ngay bằng Email '{}' trước khi rotate proxy!", current_iden, em_clean));
-                                    current_iden = em_clean.to_string();
-                                    user_tries = 0;
-                                    let ef = ef.clone();
-                                    fill_field(&adb, &serial, &ef, &current_iden, true);
-                                    sleep_ms(400);
-                                    tap_submit(&adb, &serial, &["Continue", "Next", "Log in"], &scr);
-                                    sleep_ms(2500);
-                                    continue;
-                                }
-                            }
-                        } else {
-                            let fallback_user = if !acc.username.contains('@') && !acc.username.trim().is_empty() {
-                                acc.username.trim().to_string()
-                            } else {
-                                current_iden.split('@').next().unwrap_or("").trim().to_string()
-                            };
-                            if !fallback_user.is_empty() && fallback_user != current_iden {
-                                log(&serial, "RATE_FALLBACK_USER", format!("Điền Email '{}' bị Maximum attempts -> Thử ngay bằng Username/Tiền tố (@{})!", current_iden, fallback_user));
-                                current_iden = fallback_user;
-                                user_tries = 0;
-                                let ef = ef.clone();
-                                fill_field(&adb, &serial, &ef, &current_iden, true);
-                                sleep_ms(400);
-                                tap_submit(&adb, &serial, &["Continue", "Next", "Log in"], &scr);
-                                sleep_ms(2500);
-                                continue;
-                            }
-                        }
+                    // THEO CHI DAO ANH TONY: GAP MAXIMUM ATTEMPTS = IP DA BI DANH DAU.
+                    // CAM fallback email<->username tren CUNG IP (moi lan thu la 1 lan dem -> khoa cang nang).
+                    // Bat buoc: bo nickname nay, xoay proxy MOI roi moi thu nick KHAC.
+                    if tried_alt_iden_on_rate {
+                        log(&serial, "RATE_SKIP", format!("Nick '{}' da bi Maximum attempts -> KHONG thu lai tren cung IP. Bo qua, chuyen nick khac.", current_iden));
                     }
 
                     flag_current_device_model(&adb, &serial); // ĐƯA MODEL NÀY VÀO BLACKLIST ĐỂ CÁC MÁY KHÁC TRÁNH FAKE TRÙNG
-                    if proxy_rotates < 3 {
+                    // THEO CHI DAO ANH TONY: CHI XOAY PROXY 1 LAN DUY NHAT, ROI BO NICK.
+                    // Khong retry nick da bi danh dau tren nhieu IP (lam tang muc do nghi van + ton thoi gian).
+                    if proxy_rotates < 1 {
                         proxy_rotates += 1;
-                        log(&serial, "PROXY_ROTATE", format!("Phát hiện Maximum attempts tại bước Username -> Tự động xoay SOCKS US mới + đổi full info + xóa sạch dữ liệu (lần {}/3)...", proxy_rotates));
+                        log(&serial, "PROXY_ROTATE", format!("Maximum attempts -> Xoay SOCKS US moi 1 lan duy nhat, roi chuyen nick khac..."));
                         match rotate_device_proxy(&adb, &serial) {
                             Ok(new_px) => {
-                                log(&serial, "PROXY_ROTATE", format!("Đã gán SOCKS US mới: {} -> Reset máy sạch sẽ (Reboot) và chạy lại từ đầu nick này", new_px));
+                                log(&serial, "PROXY_ROTATE", format!("Da gan SOCKS US moi: {} -> Reset may sach, BO NICK NAY, chuyen nick tiep theo", new_px));
                                 reset_app_clean(&adb, &serial, true);
-                                started = Instant::now(); // Reset lại timer cho chu kỳ proxy mới!
+                                started = Instant::now();
                                 user_tries = 0;
                                 username_stuck_restarts = 0;
                                 pwd_tries = 0;
                                 bday_tries = 0;
-                                continue;
+                                // BO NICK: bao fail va thoat de worker bop nick khac
+                                let err_msg = format!("Maximum attempts tren IP cu -> da xoay proxy moi, bo qua nick {}", acc.username);
+                                finish(&serial, false, "RATE_SKIP", &err_msg);
+                                let fail_log = format!("Bo qua tren thiet bi {}: {}", serial, err_msg);
+                                if let Some(aid) = acc.id {
+                                    sync_c69_timeline_log(aid, &fail_log, None);
+                                } else {
+                                    sync_c69_log_by_query(&acc.username, &fail_log, None);
+                                }
+                                return;
                             }
                             Err(e) => {
-                                log(&serial, "PROXY_ROTATE", format!("Không xoay được SOCKS: {}", e));
+                                log(&serial, "PROXY_ROTATE", format!("Khong xoay duoc SOCKS: {}", e));
                             }
                         }
                     } else {
-                        let err_msg = "Rate-limit Maximum attempts tại bước Username (đã đổi SOCKS 3 lần vẫn bị)";
+                        let err_msg = "Rate-limit Maximum attempts tai buoc Username";
                         finish(&serial, false, "RATE_LIMIT", err_msg);
                         let fail_log = format!("Đăng nhập dừng trên thiết bị {}: {}", serial, err_msg);
                         if let Some(aid) = acc.id {
@@ -3543,6 +3753,21 @@ pub fn start(adb: PathBuf, serials: Vec<String>, accounts: Vec<LoginAccount>, fo
                             Err(e) => {
                                 log(&serial, "BACKUP_PROFILE", format!("Lỗi lưu Profile về PC: {}", e));
                             }
+                        }
+                    }
+
+                    // THEO CHI DAO ANH TONY: GIAN NHIP giua cac nick de giam mat do request tu 1 IP.
+                    // 20-35s ngau nhien -> TikTok khong thay pattern login may moc.
+                    if !STOP.load(Ordering::SeqCst) {
+                        let wait_s = {
+                            use rand::Rng;
+                            rand::thread_rng().gen_range(20u64..=35u64)
+                        };
+                        log(&serial, "PACE_WAIT", format!("Gian nhip {}s truoc khi bop nick tiep theo (giam mat do IP)...", wait_s));
+                        // Ngu theo tung giay de co the STOP giua chung
+                        for _ in 0..wait_s {
+                            if STOP.load(Ordering::SeqCst) { break; }
+                            std::thread::sleep(std::time::Duration::from_secs(1));
                         }
                     }
 

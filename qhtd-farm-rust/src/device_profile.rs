@@ -44,54 +44,28 @@ pub struct ModelSpec {
     pub builds: &'static [BuildSpec],
 }
 
+// Pool CHỈ gồm họ Exynos 8895 (S8 / S8+ / Note8) chạy Android 9 — khớp SoC, GPU Mali-G71, kernel 4.4 thật của máy.
+// Mã build lấy từ firmware Samsung Android 9 có thật (đo trực tiếp từ bootloader các máy trong farm).
+// KHÔNG ghép model SoC khác (Exynos 9820/990/1280...) hay firmware Android 11-13 với fingerprint Android 9:
+// tổ hợp đó không tồn tại ngoài đời thật và lệch với GL/kernel/ro.hardware mà native đọc được.
 pub const MODELS: &[ModelSpec] = &[
     ModelSpec {
-        model: "SM-G975F",
-        device: "beyond2lte",
-        product: "beyond2ltexx",
-        tacs: &["35614310", "35614410", "35445210"],
+        model: "SM-G950F",
+        device: "dreamlte",
+        product: "dreamltexx",
+        tacs: &["35525709", "35866708"],
         builds: &[
-            BuildSpec { code: "G975FXXSDFUI5", year: 2021, month: 9 },
-            BuildSpec { code: "G975FXXSEFUJ2", year: 2021, month: 10 },
+            BuildSpec { code: "G950FXXUCDUD1", year: 2021, month: 4 },
         ],
     },
     ModelSpec {
-        model: "SM-G980F",
-        device: "hubbless",
-        product: "hubbleltexx",
-        tacs: &["35332611", "35332711", "35332811"],
+        model: "SM-G955F",
+        device: "dream2lte",
+        product: "dream2ltexx",
+        tacs: &["35879208", "35912308"],
         builds: &[
-            BuildSpec { code: "G980FXXU8DUE1", year: 2021, month: 5 },
-            BuildSpec { code: "G980FXXSFFVHA", year: 2022, month: 8 },
-        ],
-    },
-    ModelSpec {
-        model: "SM-G990E",
-        device: "r9q",
-        product: "r9qxx",
-        tacs: &["35028423", "35028523", "35028623"],
-        builds: &[
-            BuildSpec { code: "G990EXXU1CVC5", year: 2022, month: 3 },
-            BuildSpec { code: "G990EXXU3CVJ6", year: 2022, month: 10 },
-        ],
-    },
-    ModelSpec {
-        model: "SM-N980F",
-        device: "c1",
-        product: "c1xx",
-        tacs: &["35182911", "35183011"],
-        builds: &[
-            BuildSpec { code: "N980FXXS4FVH1", year: 2022, month: 8 },
-        ],
-    },
-    ModelSpec {
-        model: "SM-A536E",
-        device: "a53x",
-        product: "a53xnsxx",
-        tacs: &["35492144", "35492244"],
-        builds: &[
-            BuildSpec { code: "A536EXXU1AVBB", year: 2022, month: 2 },
-            BuildSpec { code: "A536EXXU4BVK1", year: 2022, month: 11 },
+            BuildSpec { code: "G955FXXUCDVG4", year: 2022, month: 7 },
+            BuildSpec { code: "G955FXXS5DSI1", year: 2019, month: 9 },
         ],
     },
     ModelSpec {
@@ -711,7 +685,17 @@ pub fn apply_script(m: &DeviceMap, facts: &LiveFacts, gaid: &str) -> String {
     s.push_str(&format!("settings put global device_name {}\n", sq(&model)));
     s.push_str(&format!("settings put secure bluetooth_name {}\n", sq(&model)));
     s.push_str("settings put secure mock_location 0\n");
+    // ANDROID 9 (SDK 28): SSAID nam trong settings_secure.xml, KHONG phai settings_ssaid.xml.
+    // Xoa SSAID cua TikTok trong ca 2 file de Android sinh SSAID moi theo android_id vua set.
     s.push_str("rm -f /data/system/users/0/settings_ssaid.xml\n");
+    s.push_str(&format!(
+        "F=/data/system/users/0/settings_secure.xml\nif [ -f $F ]; then sed -i '/name=\"android_id\"/d' $F; fi\n"
+    ));
+    // Xoa SSAID rieng cua TikTok trong settings_secure.xml (entry co package name)
+    s.push_str(&format!(
+        "for F in /data/system/users/0/settings_ssaid.xml /data/system/users/0/settings_secure.xml; do\n  if [ -f $F ]; then sed -i '/{t}/d' $F; fi\ndone\n",
+        t = TIKTOK_PKG
+    ));
     if !tz.is_empty() {
         s.push_str(&format!("setprop persist.sys.timezone {}\n", sq(&tz)));
         s.push_str(&format!("service call alarm 3 s16 {} >/dev/null 2>&1\n", sq(&tz)));
@@ -1112,6 +1096,29 @@ mod tests {
             assert!(!(m.model == "SM-G955F" && b.code == "G955FXXUCDVG4"));
         }
     }
+
+    #[test]
+    fn pool_only_contains_exynos_8895_family_with_consistent_builds() {
+        // Máy thật là Exynos 8895 (S8/S8+/Note8): pool không được chứa SoC khác.
+        for spec in MODELS {
+            assert!(
+                spec.model.starts_with("SM-G950") || spec.model.starts_with("SM-G955") || spec.model.starts_with("SM-N950"),
+                "model {} không thuộc họ Exynos 8895",
+                spec.model
+            );
+            assert!(!spec.tacs.is_empty());
+            for b in spec.builds {
+                // mã build phải cùng họ model (G955F -> G955F...), kèm năm/tháng hợp lệ
+                let prefix = &spec.model[3..]; // bỏ "SM-"
+                assert!(b.code.starts_with(prefix), "build {} lệch model {}", b.code, spec.model);
+                assert!((1..=12).contains(&b.month) && b.year >= 2017);
+                // fingerprint dựng ra phải đúng định dạng Samsung stock Android 9
+                let fp = format!("samsung/{}/{}:9/{}/{}:user/release-keys", spec.product, spec.device, AOSP_BUILD_ID, b.code);
+                assert!(fp.contains(":9/PPR1.180610.011/"));
+            }
+        }
+    }
+
 
     #[test]
     fn early_script_removes_lineage_and_sets_stock_props() {
