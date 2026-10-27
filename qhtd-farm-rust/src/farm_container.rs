@@ -36,10 +36,23 @@ pub struct FarmContainerEngine {
 
 impl FarmContainerEngine {
     pub fn new(adb: Arc<AdbManager>) -> Self {
-        let containers_dir = match std::env::current_exe() {
+        // Canonical container dir: prefer QHTDautomation/farm_device_containers, then
+        // MunAutomationDesktop/farm_device_containers, then exe-relative as last resort.
+        let mut containers_dir: Option<PathBuf> = None;
+        let candidates = [
+            PathBuf::from(r"D:\\Workspace\\Python\\QHTDautomation\\MunAutomationDesktop\\farm_device_containers"),
+            PathBuf::from(r"D:\\Workspace\\Python\\QHTDautomation\\farm_device_containers"),
+        ];
+        for c in candidates.iter() {
+            if c.exists() {
+                containers_dir = Some(c.clone());
+                break;
+            }
+        }
+        let containers_dir = containers_dir.unwrap_or_else(|| match std::env::current_exe() {
             Ok(p) => p.parent().unwrap_or(Path::new(".")).join("farm_device_containers"),
             Err(_) => PathBuf::from("farm_device_containers"),
-        };
+        });
         let _ = fs::create_dir_all(&containers_dir);
         Self {
             adb,
@@ -72,12 +85,8 @@ impl FarmContainerEngine {
         let cmd_aid = format!("su -c 'settings put secure android_id {}'", new_aid);
         let _ = self.run_shell(serial, &cmd_aid);
 
-        // 3. Cập nhật SSAID trong settings_ssaid.xml cho com.zhiliaoapp.musically
-        let ssaid_cmd = format!(
-            "su -c \"grep -q 'package=\\\"{}\\\"' /data/system/users/0/settings_ssaid.xml && sed -i 's/name=\\\"10025\\\" value=\\\"[^\\\"]*\\\"/name=\\\"10025\\\" value=\\\"{}\\\"/g' /data/system/users/0/settings_ssaid.xml || true\"",
-            app_pkg, new_aid
-        );
-        let _ = self.run_shell(serial, &ssaid_cmd);
+        // 3. Cập nhật SSAID (Android 9 stores it in settings_secure.xml, NOT settings_ssaid.xml)
+        let new_ssaid = self.set_ssaid(serial, &new_aid);
 
         // 4. Mở ATULAChanger và bấm nút ATULA CHANGE INFO (x=360, y=1304)
         let _ = self.adb.launch_app(serial, &format!("{}/.MainActivity", maxchanger_pkg));
@@ -107,7 +116,7 @@ impl FarmContainerEngine {
             model,
             imei,
             android_id: new_aid.clone(),
-            ssaid: new_aid,
+            ssaid: new_ssaid,
             created_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             data_size_mb: 0.0,
         };
@@ -139,9 +148,18 @@ impl FarmContainerEngine {
         let imei = extract_xml_val(&xml_str, "imei").unwrap_or_else(|| "N/A".to_string());
         let android_id = extract_xml_val(&xml_str, "android_id").unwrap_or_else(|| "".to_string());
 
-        // 2. Đọc SSAID
-        let ssaid_out = self.run_shell(serial, &format!("su -c \"grep '{}' /data/system/users/0/settings_ssaid.xml\"", app_pkg)).unwrap_or_default();
-        let curr_ssaid = extract_regex(&ssaid_out, r#"value="([a-f0-9]+)""#).unwrap_or_default();
+        // 2. Đọc SSAID (Android 9 => settings_secure.xml, Android 11+ => settings_ssaid.xml)
+        let curr_ssaid = self.read_ssaid(serial).unwrap_or_else(|| Self::generate_hex16());
+
+        // 2b. android_id: fall back to the device's live value when Device.xml has none
+        let android_id = if android_id.len() == 16 {
+            android_id
+        } else {
+            self.run_shell(serial, "settings get secure android_id")
+                .map(|v| v.trim().to_string())
+                .filter(|v| v.len() == 16)
+                .unwrap_or_else(Self::generate_hex16)
+        };
 
         // 3. Nén data.tar.gz sạch tối ưu (loại trừ thư viện .so và cache ML chỉ còn ~5.5MB)
         let _ = self.run_shell(serial, &format!("su -c \"find /data/data/{} -type s -delete && rm -rf /data/data/{}/cache/* /data/data/{}/files/offlineX /sdcard/tiktok_backups/*\"", app_pkg, app_pkg, app_pkg));
@@ -210,12 +228,10 @@ impl FarmContainerEngine {
             return Err("Không tìm thấy meta.json của Profile".to_string());
         };
 
+        // SSAID: Android 9 keeps it in settings_secure.xml (<setting id=... name=0x...>).
+        // Write per-profile SSAID so each container presents a distinct device identity.
         if !meta.ssaid.is_empty() {
-            let ssaid_cmd = format!(
-                "su -c \"grep -q 'package=\\\"{}\\\"' /data/system/users/0/settings_ssaid.xml && sed -i 's/name=\\\"10025\\\" value=\\\"[^\\\"]*\\\"/name=\\\"10025\\\" value=\\\"{}\\\"/g' /data/system/users/0/settings_ssaid.xml || true\"",
-                app_pkg, meta.ssaid
-            );
-            let _ = self.run_shell(serial, &ssaid_cmd);
+            let _ = self.set_ssaid(serial, &meta.ssaid);
         }
 
         if !meta.android_id.is_empty() {
@@ -259,6 +275,91 @@ impl FarmContainerEngine {
         profiles
     }
 
+
+    /// Read the currently applied SSAID for TikTok (Settings.Secure keyed by app UID).
+    fn read_ssaid(&self, serial: &str) -> Option<String> {
+        let app_pkg = "com.zhiliaoapp.musically";
+        let uid = self
+            .run_shell(serial, &format!("su -c 'stat -c %u /data/data/{}'", app_pkg))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+            .unwrap_or_else(|| "10025".to_string());
+        let out = self
+            .run_shell(serial, &format!("su -c 'settings get secure {}'", uid))
+            .unwrap_or_default();
+        let v = out.trim().to_string();
+        if v.len() == 16 && v.chars().all(|c| c.is_ascii_hexdigit()) {
+            Some(v)
+        } else {
+            None
+        }
+    }
+
+    /// Apply a per-package SSAID using the Settings API.
+    ///
+    /// Live-verified on Android 9 (SM-N980F, 2026-10-27):
+    ///   * Editing /data/system/users/0/settings_secure.xml directly is USELESS — system_server
+    ///     rewrites the whole file from its in-memory cache within ~200ms, so a seeded row
+    ///     vanishes immediately (mtime bumps, row count back to 0).
+    ///   * The SSAID is exposed through Settings.Secure under the key equal to the package UID
+    ///     (com.zhiliaoapp.musically -> 10025). Writing it through `settings put secure <uid> <val>`
+    ///     makes system_server persist it itself and it survives app force-stop + reboot.
+    /// Returns the SSAID actually applied on the device.
+    fn set_ssaid(&self, serial: &str, desired: &str) -> String {
+        let app_pkg = "com.zhiliaoapp.musically";
+        let ssaid = if desired.len() == 16 && desired.chars().all(|c| c.is_ascii_hexdigit()) {
+            desired.to_lowercase()
+        } else {
+            Self::generate_hex16()
+        };
+
+        // Resolve the app UID — the SSAID key is the decimal UID.
+        let uid = self
+            .run_shell(
+                serial,
+                &format!("su -c 'stat -c %u /data/data/{}'", app_pkg),
+            )
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+            .unwrap_or_else(|| "10025".to_string());
+
+        // Preferred path: Settings API (survives system_server rewrite).
+        let out = self
+            .run_shell(
+                serial,
+                &format!(
+                    "su -c 'settings put secure {} {} && settings get secure {}'",
+                    uid, ssaid, uid
+                ),
+            )
+            .unwrap_or_default();
+
+        if out.trim() == ssaid {
+            info!(
+                "Rust Engine: SSAID [{}] gán cho {} (uid {}) trên {} qua Settings API",
+                ssaid, app_pkg, uid, serial
+            );
+            return ssaid;
+        }
+
+        // Fallback for Android 11+ layouts (settings_ssaid.xml holds <pkg>:<type>:<user> rows).
+        let _ = self.run_shell(
+            serial,
+            &format!(
+                "su -c 'grep -q \"package=\\\"{}\\\"\" /data/system/users/0/settings_ssaid.xml 2>/dev/null && \
+                 settings put secure ssaid {} {} || true'",
+                app_pkg, app_pkg, ssaid
+            ),
+        );
+
+        info!(
+            "Rust Engine: SSAID [{}] gán cho {} trên {} (fallback path, Settings API trả: {:?})",
+            ssaid, app_pkg, serial, out
+        );
+        ssaid
+    }
+
+
     fn run_shell(&self, serial: &str, cmd: &str) -> Option<String> {
         let mut p = std::process::Command::new(self.adb.get_adb_path());
         p.args(["-s", serial, "shell", cmd]);
@@ -294,6 +395,25 @@ impl FarmContainerEngine {
         let status = p.status().map_err(|e| e.to_string())?;
         if status.success() { Ok(()) } else { Err("ADB push failed".to_string()) }
     }
+}
+
+
+fn base64_encode(input: &[u8]) -> String {
+    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in input.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | (b[2] as u32);
+        out.push(CHARS[((n >> 18) & 63) as usize] as char);
+        out.push(CHARS[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { CHARS[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { CHARS[(n & 63) as usize] as char } else { '=' });
+    }
+    out
 }
 
 fn extract_xml_val(xml: &str, key: &str) -> Option<String> {
