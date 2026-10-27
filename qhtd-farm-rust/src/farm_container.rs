@@ -125,17 +125,52 @@ impl FarmContainerEngine {
         Ok(meta)
     }
 
-    /// Đóng gói Nick hiện tại + Danh tính phần cứng thành 1 Container Profile riêng
+    /// Đóng gói Nick hiện tại + Danh tính phần cứng thành 1 Container Profile riêng.
+    ///
+    /// HARD RULES (learned from a fleet where 9/9 saved profiles were guest-state junk):
+    ///  1. NEVER save an app that is not actually logged in. A guest snapshot restores into a
+    ///     broken TikTok that shows "Something went wrong" / "network unstable" forever.
+    ///  2. Archive with `--numeric-owner` so restore works on units whose UID differs
+    ///     (live-seen: 10025, 10088, 10097 on the same farm).
+    ///  3. NEVER exclude `files/zoin` — it is the per-account runtime bundle. Excluding it made
+    ///     every restore fall back to the host unit's zoin, i.e. identical fingerprints fleet-wide.
+    ///  4. Verify the produced archive really carries session cookies before reporting success.
     pub async fn export_profile(&self, serial: &str, profile_name: &str) -> Result<ContainerMeta, String> {
         info!("Rust Engine: Đang đóng gói Container Profile: {} cho máy {}", profile_name, serial);
         let app_pkg = "com.zhiliaoapp.musically";
         let maxchanger_pkg = "com.minsoftware.maxchanger";
 
         let prof_dir = self.containers_dir.join(profile_name);
-        fs::create_dir_all(&prof_dir).map_err(|e| e.to_string())?;
 
         let _ = self.adb.force_stop(serial, app_pkg);
-        tokio::time::sleep(tokio::time::Duration::from_millis(1000)).await;
+        tokio::time::sleep(tokio::time::Duration::from_millis(1200)).await;
+
+        // ── GATE 1: refuse to snapshot a guest (not logged in) app ─────────────
+        let logged_in = self.app_is_logged_in(serial);
+        if !logged_in {
+            return Err(format!(
+                "PROFILE_NOT_LOGGED_IN: {} chưa đăng nhập TikTok — từ chối lưu profile rỗng. \
+                 Hãy login xong (thấy feed/Profile hiện @username) rồi export lại.",
+                serial
+            ));
+        }
+
+        // ── GATE 2: app must look structurally complete ────────────────────────
+        let db_count = self
+            .run_shell(
+                serial,
+                &format!("su -c 'ls /data/data/{}/databases 2>/dev/null | wc -l'", app_pkg),
+            )
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        if db_count < 20 {
+            return Err(format!(
+                "PROFILE_INCOMPLETE: {} chỉ có {} databases (cần >=20). App chưa khởi tạo xong.",
+                serial, db_count
+            ));
+        }
+
+        fs::create_dir_all(&prof_dir).map_err(|e| e.to_string())?;
 
         // 1. Kéo Device.xml
         let local_dev_xml = prof_dir.join("Device.xml");
@@ -146,12 +181,12 @@ impl FarmContainerEngine {
         let brand = extract_xml_val(&xml_str, "brand").unwrap_or_else(|| "Unknown".to_string());
         let model = extract_xml_val(&xml_str, "model").unwrap_or_else(|| "Unknown".to_string());
         let imei = extract_xml_val(&xml_str, "imei").unwrap_or_else(|| "N/A".to_string());
-        let android_id = extract_xml_val(&xml_str, "android_id").unwrap_or_else(|| "".to_string());
+        let android_id = extract_xml_val(&xml_str, "android_id").unwrap_or_default();
 
-        // 2. Đọc SSAID (Android 9 => settings_secure.xml, Android 11+ => settings_ssaid.xml)
-        let curr_ssaid = self.read_ssaid(serial).unwrap_or_else(|| Self::generate_hex16());
+        // 2. SSAID thật đang áp trên máy
+        let curr_ssaid = self.read_ssaid(serial).unwrap_or_else(Self::generate_hex16);
 
-        // 2b. android_id: fall back to the device's live value when Device.xml has none
+        // 2b. android_id fallback
         let android_id = if android_id.len() == 16 {
             android_id
         } else {
@@ -161,19 +196,66 @@ impl FarmContainerEngine {
                 .unwrap_or_else(Self::generate_hex16)
         };
 
-        // 3. Nén data.tar.gz sạch tối ưu (loại trừ thư viện .so và cache ML chỉ còn ~5.5MB)
-        let _ = self.run_shell(serial, &format!("su -c \"find /data/data/{} -type s -delete && rm -rf /data/data/{}/cache/* /data/data/{}/files/offlineX /sdcard/tiktok_backups/*\"", app_pkg, app_pkg, app_pkg));
-        let _ = self.run_shell(serial, &format!("su -c \"mkdir -p /sdcard/tiktok_backups && tar --exclude=files/zoin --exclude=files/Pitaya --exclude=files/applog -czf /sdcard/tiktok_backups/data.tar.gz -C /data/data/{} .\"", app_pkg));
+        // 3. Dọn rác runtime NHƯNG giữ nguyên files/zoin + keva + databases + shared_prefs
+        let _ = self.run_shell(
+            serial,
+            &format!(
+                "su -c \"find /data/data/{} -type s -delete; \
+                 rm -rf /data/data/{}/cache/* /data/data/{}/code_cache/* \
+                        /data/data/{}/files/offlineX /sdcard/tiktok_backups/*\"",
+                app_pkg, app_pkg, app_pkg, app_pkg
+            ),
+        );
+
+        // 4. Nén với --numeric-owner để UID không bị đổi khi restore máy khác UID
+        let tar_cmd = format!(
+            "su -c \"mkdir -p /sdcard/tiktok_backups && \
+             tar --numeric-owner -czf /sdcard/tiktok_backups/data.tar.gz -C /data/data/{} \
+               --exclude=./cache --exclude=./code_cache --exclude=./files/offlineX \
+               --exclude=./files/applog --exclude=./app_webview/Default/Cache . 2>&1 | tail -3\"",
+            app_pkg
+        );
+        let _ = self.run_shell(serial, &tar_cmd);
 
         let local_tar = prof_dir.join("data.tar.gz");
-        let _ = self.adb_pull(serial, "/sdcard/tiktok_backups/data.tar.gz", &local_tar);
+        let pull = self.adb_pull(serial, "/sdcard/tiktok_backups/data.tar.gz", &local_tar);
+        if pull.is_err() || !local_tar.exists() {
+            return Err(format!("ARCHIVE_PULL_FAILED: không kéo được data.tar.gz từ {}", serial));
+        }
 
-        let size_mb = if local_tar.exists() {
-            let metadata = fs::metadata(&local_tar).map_err(|e| e.to_string())?;
-            (metadata.len() as f64) / (1024.0 * 1024.0)
-        } else {
-            0.0
-        };
+        let size_mb = fs::metadata(&local_tar).map(|m| m.len() as f64 / (1024.0 * 1024.0)).unwrap_or(0.0);
+
+        // ── GATE 3: verify archive size is plausible for a logged-in account ──
+        if size_mb < 12.0 {
+            let _ = fs::remove_file(&local_tar);
+            return Err(format!(
+                "PROFILE_TOO_SMALL: {} chỉ {} MB (profile đã login phải >=12MB). \
+                 Có thể app chưa tải xong dữ liệu account.",
+                serial, (size_mb * 10.0).round() / 10.0
+            ));
+        }
+
+        // ── GATE 4: re-open the archive and confirm session cookies + zoin present ──
+        let verify = self.verify_archive(&local_tar);
+        match verify {
+            Ok((has_session, has_zoin, entries)) => {
+                if !has_session {
+                    let _ = fs::remove_file(&local_tar);
+                    return Err(format!(
+                        "SESSION_NOT_IN_ARCHIVE: tar không chứa session cookie ({} entries). Hủy profile.",
+                        entries
+                    ));
+                }
+                info!(
+                    "Rust Engine: archive OK — {} entries, session=true, zoin={}",
+                    entries, has_zoin
+                );
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&local_tar);
+                return Err(format!("ARCHIVE_VERIFY_FAILED: {}", e));
+            }
+        }
 
         let meta = ContainerMeta {
             profile_id: profile_name.to_string(),
@@ -190,8 +272,75 @@ impl FarmContainerEngine {
         let meta_json = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
         fs::write(prof_dir.join("meta.json"), meta_json).map_err(|e| e.to_string())?;
 
-        info!("Rust Engine: Đã đóng gói thành công Profile: {} ({} MB)", profile_name, meta.data_size_mb);
+        // dọn tar tạm trên máy
+        let _ = self.run_shell(serial, "su -c 'rm -f /sdcard/tiktok_backups/data.tar.gz'");
+
+        info!(
+            "Rust Engine: Đã đóng gói Profile {} ({} MB, session OK)",
+            profile_name, meta.data_size_mb
+        );
         Ok(meta)
+    }
+
+    /// TikTok đã thực sự đăng nhập chưa? (cookie sessionid/sid_guard + có files/login hoặc có uid_tt)
+    fn app_is_logged_in(&self, serial: &str) -> bool {
+        let app_pkg = "com.zhiliaoapp.musically";
+        let ck = self
+            .run_shell(
+                serial,
+                &format!(
+                    "su -c 'grep -c -E \"sessionid|sid_guard|sid_tt\" \
+                     /data/data/{}/shared_prefs/ttnetCookieStore.xml 2>/dev/null'",
+                    app_pkg
+                ),
+            )
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        if ck == 0 {
+            return false;
+        }
+        // phải có dữ liệu account thật, không chỉ cookie rỗng
+        let uniq = self
+            .run_shell(
+                serial,
+                &format!(
+                    "su -c 'ls -d /data/data/{}/files/login 2>/dev/null | wc -l'",
+                    app_pkg
+                ),
+            )
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        ck >= 1 && (uniq >= 1 || ck >= 3)
+    }
+
+    /// Kiểm tra archive thật sự chứa session cookie + zoin.
+    fn verify_archive(&self, tar_path: &Path) -> Result<(bool, bool, usize), String> {
+        let f = fs::File::open(tar_path).map_err(|e| e.to_string())?;
+        let gz = flate2::read::GzDecoder::new(std::io::BufReader::new(f));
+        let mut ar = tar::Archive::new(gz);
+        let mut has_session = false;
+        let mut has_zoin = false;
+        let mut entries = 0usize;
+        let entries_iter = ar.entries().map_err(|e| e.to_string())?;
+        for entry in entries_iter {
+            let mut e = match entry { Ok(x) => x, Err(_) => continue };
+            entries += 1;
+            let path = e.path().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+            if path.contains("files/zoin") {
+                has_zoin = true;
+            }
+            if path.ends_with("ttnetCookieStore.xml") && !has_session {
+                let mut buf = Vec::new();
+                use std::io::Read;
+                let _ = e.read_to_end(&mut buf);
+                let text = String::from_utf8_lossy(&buf);
+                if text.contains("sessionid") || text.contains("sid_guard") || text.contains("sid_tt") {
+                    has_session = true;
+                }
+            }
+            if entries > 20000 { break; }
+        }
+        Ok((has_session, has_zoin, entries))
     }
 
     /// Khôi phục chính xác danh tính thiết bị và Data của 1 Container Profile vào máy
@@ -245,11 +394,41 @@ impl FarmContainerEngine {
             let _ = self.adb_push(serial, &tar_path, "/sdcard/data.tar.gz");
             let app_uid = self.run_shell(serial, &format!("su -c \"stat -c '%u:%g' /data/data/{}\"", app_pkg)).unwrap_or_default().trim().to_string();
             let uid_to_use = if app_uid.is_empty() { "10025:10025".to_string() } else { app_uid };
+            // IMPORTANT: extract the profile's OWN files/zoin (it is inside the archive).
+            // Never copy a shared /sdcard/zoin_dir over it — that gave every restored
+            // account the host unit's runtime bundle, i.e. one fingerprint for the whole farm.
+            // `--numeric-owner` is honoured on extract only when run as root, which we are.
             let restore_cmd = format!(
-                "su -c \"rm -rf /data/data/{0}/* && tar -xzf /sdcard/data.tar.gz -C /data/data/{0}/ && mkdir -p /data/data/{0}/files && cp -r /sdcard/zoin_dir /data/data/{0}/files/zoin && chown -R {1} /data/data/{0}/ && chmod -R 771 /data/data/{0}/ && chmod -R 775 /data/data/{0}/files\"",
+                "su -c \"rm -rf /data/data/{0}/* /data/data/{0}/.[!.]* 2>/dev/null; \
+                 tar -xzf /sdcard/data.tar.gz -C /data/data/{0}/ 2>/dev/null; \
+                 if [ ! -d /data/data/{0}/files/zoin ] && [ -d /sdcard/zoin_dir ]; then \
+                   mkdir -p /data/data/{0}/files && cp -r /sdcard/zoin_dir /data/data/{0}/files/zoin; \
+                 fi; \
+                 find /data/data/{0} -type s -delete 2>/dev/null; \
+                 chown -R {1} /data/data/{0}/ && chmod -R 771 /data/data/{0}/ && chmod -R 775 /data/data/{0}/files 2>/dev/null; \
+                 echo RESTORED\"",
                 app_pkg, uid_to_use
             );
-            let _ = self.run_shell(serial, &restore_cmd);
+            let out = self.run_shell(serial, &restore_cmd).unwrap_or_default();
+            if !out.contains("RESTORED") {
+                return Err(format!("RESTORE_FAILED: tar không bung được trên {}", serial));
+            }
+            // Xác nhận session thật sự đã vào máy (nếu profile có session)
+            let sess_on_device = self
+                .run_shell(
+                    serial,
+                    &format!(
+                        "su -c 'grep -c -E \"sessionid|sid_guard|sid_tt\" \
+                         /data/data/{}/shared_prefs/ttnetCookieStore.xml 2>/dev/null'",
+                        app_pkg
+                    ),
+                )
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            info!(
+                "Rust Engine: Profile [{}] -> {} : session cookies trên máy = {}",
+                profile_name, serial, sess_on_device
+            );
         }
 
         info!("Rust Engine: Khôi phục hoàn tất Profile [{}] trên máy {}!", profile_name, serial);

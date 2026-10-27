@@ -30,6 +30,8 @@ tokio-tungstenite = "0.24"
 mimalloc = { version = "0.1", default-features = false }
 zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
 eframe = { version = "0.28", default-features = false, features = ["glow", "default_fonts"] }
+flate2 = "1.0"
+tar = "0.4"
 
 [[bin]]
 name = "qhtd-farm-core"
