@@ -263,7 +263,6 @@ impl IpaTool {
             self.storefront = sf.to_string();
         }
     }
-}
 
     pub async fn authenticate(&mut self, code: Option<&str>) -> AuthOutcome {
         let mut final_password = self.password.clone();
@@ -493,7 +492,6 @@ impl IpaTool {
         }
         Ok(format_version_entries(&ver_ids, &labels))
     }
-}
 
     pub async fn download_ipa(
         &self,
