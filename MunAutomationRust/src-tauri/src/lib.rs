@@ -2,11 +2,17 @@ pub mod android_nurture;
 pub mod anti_browser;
 pub mod c69_router;
 pub mod commands;
+pub mod ipatool;
 pub mod network_auditor;
 
-use commands::{list_network_interfaces, scan_adb_devices, start_nurture, stop_nurture, AppState};
+use commands::{
+    download_ipa, list_network_interfaces, login_apple_id, lookup_app, scan_adb_devices,
+    start_nurture, stop_nurture, AppState,
+};
+use ipatool::SharedIpaTool;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use tokio::sync::Mutex;
 
 pub fn run() {
     tauri::Builder::default()
@@ -14,11 +20,15 @@ pub fn run() {
         .manage(AppState {
             is_running: Arc::new(AtomicBool::new(false)),
         })
+        .manage(Arc::new(Mutex::new(None::<ipatool::IpaTool>)) as SharedIpaTool)
         .invoke_handler(tauri::generate_handler![
             scan_adb_devices,
             list_network_interfaces,
             start_nurture,
-            stop_nurture
+            stop_nurture,
+            login_apple_id,
+            lookup_app,
+            download_ipa
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

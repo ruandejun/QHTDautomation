@@ -1,7 +1,11 @@
 use crate::c69_router::{C69RouterManager, InterfaceInfo};
+use crate::ipatool::{
+    extract_app_id, get_app_details_from_itunes, AuthOutcome, IpaTool, SharedIpaTool,
+};
 use chrono::Local;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -283,4 +287,88 @@ pub async fn stop_nurture(state: State<'_, AppState>) -> Result<String, String> 
 
     state.is_running.store(false, Ordering::SeqCst);
     Ok("Đã gửi lệnh dừng tiến trình nuôi.".to_string())
+}
+
+#[tauri::command]
+pub async fn login_apple_id(
+    email: String,
+    password: String,
+    two_fa_code: String,
+    ipa: State<'_, SharedIpaTool>,
+) -> Result<String, String> {
+    let mut tool = IpaTool::new(email, password).map_err(|e| json!({"error": e}).to_string())?;
+    let code = two_fa_code.trim();
+    let code = if code.is_empty() { None } else { Some(code) };
+    let outcome = tool.authenticate(code).await;
+    match outcome {
+        AuthOutcome::Success { .. } => {
+            *ipa.lock().await = Some(tool);
+            Ok(json!({"success": true}).to_string())
+        }
+        AuthOutcome::Requires2Fa => Ok(json!({
+            "error": "Yêu cầu mã 2FA",
+            "needs_2fa": true
+        })
+        .to_string()),
+        AuthOutcome::Failed(msg) => Ok(json!({"error": msg}).to_string()),
+    }
+}
+
+#[tauri::command]
+pub async fn lookup_app(app_query: String, ipa: State<'_, SharedIpaTool>) -> Result<String, String> {
+    let app_id = extract_app_id(&app_query);
+    if app_id.is_empty() {
+        return Ok(json!({"error": "Không tìm thấy App ID hợp lệ từ query."}).to_string());
+    }
+    let details = match get_app_details_from_itunes(&app_id).await {
+        Ok(d) => d,
+        Err(_) => {
+            return Ok(json!({"error": "Không thể truy vấn thông tin ứng dụng từ iTunes."}).to_string())
+        }
+    };
+    let guard = ipa.lock().await;
+    let Some(tool) = guard.as_ref() else {
+        return Ok(json!({"error": "Vui lòng đăng nhập Apple ID trước."}).to_string());
+    };
+    if !tool.is_authenticated() {
+        return Ok(json!({"error": "Vui lòng đăng nhập Apple ID trước."}).to_string());
+    }
+    match tool.lookup_versions(&app_id).await {
+        Ok(versions) => Ok(json!({
+            "app": {
+                "appId": app_id,
+                "name": details.name,
+                "bundleId": details.bundle_id,
+                "latestVersion": details.version,
+                "icon": details.icon,
+                "seller": details.artist
+            },
+            "versions": versions
+        })
+        .to_string()),
+        Err(e) => Ok(json!({"error": e}).to_string()),
+    }
+}
+
+#[tauri::command]
+pub async fn download_ipa(
+    app_id: String,
+    version_id: String,
+    ipa: State<'_, SharedIpaTool>,
+) -> Result<String, String> {
+    let guard = ipa.lock().await;
+    let Some(tool) = guard.as_ref() else {
+        return Ok(json!({"error": "Vui lòng đăng nhập Apple ID trước."}).to_string());
+    };
+    if !tool.is_authenticated() {
+        return Ok(json!({"error": "Vui lòng đăng nhập Apple ID trước."}).to_string());
+    }
+    let dl_dir = std::env::current_dir()
+        .unwrap_or_else(|_| std::path::PathBuf::from("."))
+        .join("downloads");
+    let ipa_path = dl_dir.join(format!("{app_id}_{version_id}.ipa"));
+    match tool.download_ipa(&app_id, &version_id, &ipa_path).await {
+        Ok(()) => Ok(json!({"success": true, "path": ipa_path.to_string_lossy()}).to_string()),
+        Err(e) => Ok(json!({"error": e}).to_string()),
+    }
 }
