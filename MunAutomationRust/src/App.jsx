@@ -49,6 +49,36 @@ function IpaPage() {
     setInfo(r.app); setVersions(r.versions || []);
     setMsg(`Tìm thấy ${(r.versions || []).length} phiên bản.`);
   });
+  const [iosDevices, setIosDevices] = useState([]);
+  const [udid, setUdid] = useState("");
+  const [apps, setApps] = useState([]);
+  const [appFilter, setAppFilter] = useState("");
+  const scanDevices = () => run(async () => {
+    const r = await tauriInvoke("scan_ios_devices");
+    if (r.error) { setErr(r.error); return; }
+    const list = r.devices || [];
+    setIosDevices(list); setApps([]);
+    if (list.length === 0) { setUdid(""); setErr("Không thấy iPhone nào qua USB. Cắm cáp, mở khóa máy và bấm Tin cậy."); return; }
+    setUdid(list[0].udid);
+    setMsg(`Thấy ${list.length} iPhone.`);
+  });
+  const scanApps = () => run(async () => {
+    const r = await tauriInvoke("list_ios_apps", { udid });
+    if (r.error) { setErr(r.error); return; }
+    setApps(r.apps || []);
+    if ((r.apps || []).length === 0) setMsg("Máy này chưa cài app nào từ App Store (chỉ có app hệ thống).");
+    else setMsg(`Máy có ${(r.apps || []).length} app đã cài.`);
+  });
+  const pickApp = (a) => run(async () => {
+    const b = await tauriInvoke("lookup_bundle_id", { bundleId: a.bundle_id });
+    if (b.error) { setErr(b.error); return; }
+    setQuery(b.app_id);
+    if (!loggedIn) { setMsg(`Đã chọn ${a.name} (ID ${b.app_id}). Đăng nhập Apple ID để xem các phiên bản.`); return; }
+    const r = await tauriInvoke("lookup_app", { appQuery: b.app_id });
+    if (r.error) { setErr(r.error); return; }
+    setInfo(r.app); setVersions(r.versions || []);
+    setMsg(`${a.name}: máy đang cài ${a.version}, tìm thấy ${(r.versions || []).length} phiên bản.`);
+  });
   const download = (v) => run(async () => {
     setMsg(`Đang tải bản ${v.version} ...`);
     const r = await tauriInvoke("download_ipa", { appId: info.appId, versionId: v.id });
@@ -60,6 +90,35 @@ function IpaPage() {
   return (
     <div style={{ flex: 1, overflow: "auto", padding: "24px", display: "flex", flexDirection: "column", gap: "16px" }}>
       <h1 style={{ fontSize: "18px", fontWeight: "700" }}>IPA Downgrade (Rust)</h1>
+      <div style={{ display: "flex", flexDirection: "column", gap: "8px", padding: "12px", backgroundColor: "#131b2e", border: "1px solid #1e293b", borderRadius: "8px" }}>
+        <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
+          <b style={{ fontSize: "13px" }}>iPhone cắm USB</b>
+          <button style={btn} disabled={busy} onClick={scanDevices}>Quét thiết bị</button>
+          {iosDevices.length > 0 && (
+            <select style={inp} value={udid} onChange={(e) => { setUdid(e.target.value); setApps([]); }}>
+              {iosDevices.map((d) => (
+                <option key={d.udid} value={d.udid}>{d.name} · iOS {d.product_version} · {d.product_type}</option>
+              ))}
+            </select>
+          )}
+          {udid && <button style={btn} disabled={busy} onClick={scanApps}>Lấy danh sách app</button>}
+        </div>
+        {apps.length > 0 && (
+          <>
+            <input style={inp} placeholder="Lọc app theo tên hoặc bundle id" value={appFilter} onChange={(e) => setAppFilter(e.target.value)} />
+            <div style={{ maxHeight: "220px", overflow: "auto", display: "flex", flexDirection: "column", gap: "4px" }}>
+              {apps
+                .filter((a) => (a.name + a.bundle_id).toLowerCase().includes(appFilter.toLowerCase()))
+                .map((a) => (
+                  <div key={a.bundle_id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 10px", backgroundColor: "#0f172a", borderRadius: "6px", fontSize: "13px" }}>
+                    <span>{a.name} <span style={{ color: "#94a3b8", fontSize: "12px" }}>· {a.version} · {a.bundle_id}</span></span>
+                    <button style={btn} disabled={busy} onClick={() => pickApp(a)}>Hạ cấp</button>
+                  </div>
+                ))}
+            </div>
+          </>
+        )}
+      </div>
       {!loggedIn && (
         <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
           <input style={inp} placeholder="Apple ID (email)" value={email} onChange={(e) => setEmail(e.target.value)} />
@@ -70,7 +129,7 @@ function IpaPage() {
       )}
       {loggedIn && (
         <div style={{ display: "flex", gap: "8px" }}>
-          <input style={{ ...inp, width: "360px" }} placeholder="Tên app, link App Store hoặc App ID (vd 835599320)" value={query} onChange={(e) => setQuery(e.target.value)} />
+          <input style={{ ...inp, width: "360px" }} placeholder="Link App Store hoặc App ID (vd 835599320)" value={query} onChange={(e) => setQuery(e.target.value)} />
           <button style={btn} disabled={busy} onClick={lookup}>Tra cứu</button>
         </div>
       )}

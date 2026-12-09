@@ -351,6 +351,30 @@ pub async fn lookup_app(app_query: String, ipa: State<'_, SharedIpaTool>) -> Res
 }
 
 #[tauri::command]
+pub async fn scan_ios_devices() -> Result<String, String> {
+    match crate::ios_device::scan_devices().await {
+        Ok(d) => Ok(json!({"devices": d}).to_string()),
+        Err(e) => Ok(json!({"error": e}).to_string()),
+    }
+}
+
+#[tauri::command]
+pub async fn list_ios_apps(udid: String) -> Result<String, String> {
+    match crate::ios_device::list_apps(&udid).await {
+        Ok(a) => Ok(json!({"apps": a}).to_string()),
+        Err(e) => Ok(json!({"error": e}).to_string()),
+    }
+}
+
+#[tauri::command]
+pub async fn lookup_bundle_id(bundle_id: String) -> Result<String, String> {
+    match crate::ios_device::lookup_track_id(&bundle_id).await {
+        Ok(id) => Ok(json!({"app_id": id}).to_string()),
+        Err(e) => Ok(json!({"error": e}).to_string()),
+    }
+}
+
+#[tauri::command]
 pub async fn download_ipa(
     app_id: String,
     version_id: String,

@@ -2,12 +2,13 @@ pub mod android_nurture;
 pub mod anti_browser;
 pub mod c69_router;
 pub mod commands;
+pub mod ios_device;
 pub mod ipatool;
 pub mod network_auditor;
 
 use commands::{
-    download_ipa, list_network_interfaces, login_apple_id, lookup_app, scan_adb_devices,
-    start_nurture, stop_nurture, AppState,
+    download_ipa, list_ios_apps, list_network_interfaces, login_apple_id, lookup_app,
+    lookup_bundle_id, scan_adb_devices, scan_ios_devices, start_nurture, stop_nurture, AppState,
 };
 use ipatool::SharedIpaTool;
 use std::sync::atomic::AtomicBool;
@@ -23,6 +24,9 @@ pub fn run() {
         .manage(Arc::new(Mutex::new(None::<ipatool::IpaTool>)) as SharedIpaTool)
         .invoke_handler(tauri::generate_handler![
             scan_adb_devices,
+            scan_ios_devices,
+            list_ios_apps,
+            lookup_bundle_id,
             list_network_interfaces,
             start_nurture,
             stop_nurture,
