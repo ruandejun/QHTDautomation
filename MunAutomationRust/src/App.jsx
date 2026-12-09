@@ -14,7 +14,90 @@ import {
   Zap 
 } from "lucide-react";
 
+const tauriInvoke = async (cmd, args) => {
+  const raw = await window.__TAURI__.core.invoke(cmd, args);
+  return typeof raw === "string" ? JSON.parse(raw) : raw;
+};
+
+function IpaPage() {
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [code, setCode] = useState("");
+  const [needs2fa, setNeeds2fa] = useState(false);
+  const [loggedIn, setLoggedIn] = useState(false);
+  const [query, setQuery] = useState("");
+  const [info, setInfo] = useState(null);
+  const [versions, setVersions] = useState([]);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState("");
+  const [err, setErr] = useState("");
+
+  const run = async (fn) => {
+    setBusy(true); setErr(""); setMsg("");
+    try { await fn(); } catch (e) { setErr(String(e)); }
+    setBusy(false);
+  };
+  const login = () => run(async () => {
+    const r = await tauriInvoke("login_apple_id", { email, password, twoFaCode: code });
+    if (r.success) { setLoggedIn(true); setNeeds2fa(false); setMsg("Đăng nhập Apple ID thành công."); }
+    else if (r.needs_2fa) { setNeeds2fa(true); setErr("Apple yêu cầu mã 2FA — nhập mã rồi bấm Đăng nhập lại."); }
+    else setErr(r.error || "Đăng nhập thất bại.");
+  });
+  const lookup = () => run(async () => {
+    const r = await tauriInvoke("lookup_app", { appQuery: query });
+    if (r.error) { setErr(r.error); return; }
+    setInfo(r.app); setVersions(r.versions || []);
+    setMsg(`Tìm thấy ${(r.versions || []).length} phiên bản.`);
+  });
+  const download = (v) => run(async () => {
+    setMsg(`Đang tải bản ${v.version} ...`);
+    const r = await tauriInvoke("download_ipa", { appId: info.appId, versionId: v.id });
+    if (r.error) { setMsg(""); setErr(r.error); } else setMsg(`Đã tải xong: ${r.path}`);
+  });
+
+  const inp = { padding: "10px 12px", backgroundColor: "#0f172a", color: "#f8fafc", border: "1px solid #334155", borderRadius: "8px", fontSize: "13px" };
+  const btn = { padding: "10px 16px", backgroundColor: "#3b82f6", color: "#fff", border: "none", borderRadius: "8px", fontWeight: "600", fontSize: "13px", cursor: busy ? "wait" : "pointer" };
+  return (
+    <div style={{ flex: 1, overflow: "auto", padding: "24px", display: "flex", flexDirection: "column", gap: "16px" }}>
+      <h1 style={{ fontSize: "18px", fontWeight: "700" }}>IPA Downgrade (Rust)</h1>
+      {!loggedIn && (
+        <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+          <input style={inp} placeholder="Apple ID (email)" value={email} onChange={(e) => setEmail(e.target.value)} />
+          <input style={inp} type="password" placeholder="Mật khẩu" value={password} onChange={(e) => setPassword(e.target.value)} />
+          {needs2fa && <input style={inp} placeholder="Mã 2FA" value={code} onChange={(e) => setCode(e.target.value)} />}
+          <button style={btn} disabled={busy} onClick={login}>Đăng nhập</button>
+        </div>
+      )}
+      {loggedIn && (
+        <div style={{ display: "flex", gap: "8px" }}>
+          <input style={{ ...inp, width: "360px" }} placeholder="Tên app, link App Store hoặc App ID (vd 835599320)" value={query} onChange={(e) => setQuery(e.target.value)} />
+          <button style={btn} disabled={busy} onClick={lookup}>Tra cứu</button>
+        </div>
+      )}
+      {msg && <div style={{ color: "#10b981", fontSize: "13px" }}>{msg}</div>}
+      {err && <div style={{ color: "#ef4444", fontSize: "13px" }}>{err}</div>}
+      {info && (
+        <div style={{ display: "flex", gap: "12px", alignItems: "center" }}>
+          {info.icon && <img src={info.icon} width="48" height="48" style={{ borderRadius: "10px" }} />}
+          <div><b>{info.name}</b><div style={{ fontSize: "12px", color: "#94a3b8" }}>{info.bundleId} · mới nhất {info.latestVersion}</div></div>
+        </div>
+      )}
+      {versions.length > 0 && (
+        <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+          {versions.map((v) => (
+            <div key={v.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 12px", backgroundColor: "#131b2e", border: "1px solid #1e293b", borderRadius: "8px", fontSize: "13px" }}>
+              <span>{v.version}</span>
+              <button style={btn} disabled={busy} onClick={() => download(v)}>Tải IPA</button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function App() {
+  const [page, setPage] = useState("nurture");
   const [engine, setEngine] = useState("android"); // "android" | "browser"
   const [devices, setDevices] = useState([
     { serial: "R58M34ABCD", model: "Samsung Galaxy A52", state: "device", battery: "92%" },
@@ -105,17 +188,20 @@ export default function App() {
         </div>
 
         <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
-          <button style={{ display: "flex", alignItems: "center", gap: "10px", padding: "10px 14px", backgroundColor: "#1e293b", color: "#38bdf8", border: "1px solid #38bdf8", borderRadius: "8px", fontWeight: "600", fontSize: "13px", cursor: "pointer", textAlign: "left" }}>
+          <button onClick={() => setPage("nurture")} style={{ display: "flex", alignItems: "center", gap: "10px", padding: "10px 14px", ...(page === "nurture" ? { backgroundColor: "#1e293b", color: "#38bdf8", border: "1px solid #38bdf8", fontWeight: "600" } : { backgroundColor: "transparent", color: "#94a3b8", border: "none", fontWeight: "500" }), borderRadius: "8px", fontSize: "13px", cursor: "pointer", textAlign: "left" }}>
             <Layers size={16} /> Nuôi TikTok Vòng Lặp
           </button>
-          <button style={{ display: "flex", alignItems: "center", gap: "10px", padding: "10px 14px", backgroundColor: "transparent", color: "#94a3b8", border: "none", borderRadius: "8px", fontWeight: "500", fontSize: "13px", cursor: "pointer", textAlign: "left" }}>
+          <button onClick={() => setPage("farm")} style={{ display: "flex", alignItems: "center", gap: "10px", padding: "10px 14px", ...(page === "farm" ? { backgroundColor: "#1e293b", color: "#38bdf8", border: "1px solid #38bdf8", fontWeight: "600" } : { backgroundColor: "transparent", color: "#94a3b8", border: "none", fontWeight: "500" }), borderRadius: "8px", fontSize: "13px", cursor: "pointer", textAlign: "left" }}>
             <Smartphone size={16} /> Quản lý Phone Farm
           </button>
-          <button style={{ display: "flex", alignItems: "center", gap: "10px", padding: "10px 14px", backgroundColor: "transparent", color: "#94a3b8", border: "none", borderRadius: "8px", fontWeight: "500", fontSize: "13px", cursor: "pointer", textAlign: "left" }}>
+          <button onClick={() => setPage("browser")} style={{ display: "flex", alignItems: "center", gap: "10px", padding: "10px 14px", ...(page === "browser" ? { backgroundColor: "#1e293b", color: "#38bdf8", border: "1px solid #38bdf8", fontWeight: "600" } : { backgroundColor: "transparent", color: "#94a3b8", border: "none", fontWeight: "500" }), borderRadius: "8px", fontSize: "13px", cursor: "pointer", textAlign: "left" }}>
             <Globe size={16} /> Mun Anti-Browser
           </button>
-          <button style={{ display: "flex", alignItems: "center", gap: "10px", padding: "10px 14px", backgroundColor: "transparent", color: "#94a3b8", border: "none", borderRadius: "8px", fontWeight: "500", fontSize: "13px", cursor: "pointer", textAlign: "left" }}>
+          <button onClick={() => setPage("config")} style={{ display: "flex", alignItems: "center", gap: "10px", padding: "10px 14px", ...(page === "config" ? { backgroundColor: "#1e293b", color: "#38bdf8", border: "1px solid #38bdf8", fontWeight: "600" } : { backgroundColor: "transparent", color: "#94a3b8", border: "none", fontWeight: "500" }), borderRadius: "8px", fontSize: "13px", cursor: "pointer", textAlign: "left" }}>
             <Settings size={16} /> Cấu hình C69 / Proxy
+          </button>
+          <button onClick={() => setPage("ipa")} style={{ display: "flex", alignItems: "center", gap: "10px", padding: "10px 14px", ...(page === "ipa" ? { backgroundColor: "#1e293b", color: "#38bdf8", border: "1px solid #38bdf8", fontWeight: "600" } : { backgroundColor: "transparent", color: "#94a3b8", border: "none", fontWeight: "500" }), borderRadius: "8px", fontSize: "13px", cursor: "pointer", textAlign: "left" }}>
+            <Zap size={16} /> IPA Downgrade
           </button>
         </div>
 
@@ -132,7 +218,7 @@ export default function App() {
         </div>
       </div>
 
-      {/* Main Content */}
+      {page === "ipa" ? <IpaPage /> : page !== "nurture" ? (<div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", color: "#94a3b8" }}>Mục này chưa được port sang bản Rust.</div>) : (
       <div style={{ flex: 1, display: "flex", flexDirection: "column", overflow: "hidden" }}>
         {/* Top Header */}
         <div style={{ padding: "16px 24px", borderBottom: "1px solid #1e293b", display: "flex", alignItems: "center", justifyContent: "space-between", backgroundColor: "#0f172a" }}>
@@ -280,6 +366,7 @@ export default function App() {
           </div>
         </div>
       </div>
+    )}
     </div>
   );
 }
