@@ -375,6 +375,14 @@ pub async fn lookup_bundle_id(bundle_id: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+pub async fn erase_ios_device(udid: String) -> Result<String, String> {
+    match crate::ios_device::erase_device(&udid).await {
+        Ok(()) => Ok(json!({"success": true}).to_string()),
+        Err(e) => Ok(json!({"error": e}).to_string()),
+    }
+}
+
+#[tauri::command]
 pub async fn download_ipa(
     app_id: String,
     version_id: String,

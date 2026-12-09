@@ -69,6 +69,13 @@ function IpaPage() {
     if ((r.apps || []).length === 0) setMsg("Máy này chưa cài app nào từ App Store (chỉ có app hệ thống).");
     else setMsg(`Máy có ${(r.apps || []).length} app đã cài.`);
   });
+  const [eraseConfirm, setEraseConfirm] = useState("");
+  const eraseDevice = () => run(async () => {
+    if (eraseConfirm.trim().toUpperCase() !== "XOA") { setErr('Gõ đúng chữ "XOA" (không dấu) để xác nhận.'); return; }
+    setMsg("Đang gửi lệnh xoá... máy sẽ khởi động lại.");
+    const r = await tauriInvoke("erase_ios_device", { udid });
+    if (r.error) { setMsg(""); setErr(r.error); } else { setMsg("Đã gửi lệnh xoá. Máy đang về trạng thái xuất xưởng."); setEraseConfirm(""); }
+  });
   const pickApp = (a) => run(async () => {
     const b = await tauriInvoke("lookup_bundle_id", { bundleId: a.bundle_id });
     if (b.error) { setErr(b.error); return; }
@@ -103,6 +110,13 @@ function IpaPage() {
           )}
           {udid && <button style={btn} disabled={busy} onClick={scanApps}>Lấy danh sách app</button>}
         </div>
+        {udid && (
+          <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap", marginTop: "4px", paddingTop: "8px", borderTop: "1px solid #334155" }}>
+            <span style={{ color: "#f87171", fontSize: "12px" }}>⚠️ Xoá toàn bộ dữ liệu + cài đặt máy (không hoàn tác được):</span>
+            <input style={inp} placeholder='Gõ "XOA" để xác nhận' value={eraseConfirm} onChange={(e) => setEraseConfirm(e.target.value)} />
+            <button style={{ ...btn, backgroundColor: "#dc2626" }} disabled={busy} onClick={eraseDevice}>Xoá máy (Erase)</button>
+          </div>
+        )}
         {apps.length > 0 && (
           <>
             <input style={inp} placeholder="Lọc app theo tên hoặc bundle id" value={appFilter} onChange={(e) => setAppFilter(e.target.value)} />

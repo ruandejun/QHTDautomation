@@ -7,8 +7,8 @@ pub mod ipatool;
 pub mod network_auditor;
 
 use commands::{
-    download_ipa, list_ios_apps, list_network_interfaces, login_apple_id, lookup_app,
-    lookup_bundle_id, scan_adb_devices, scan_ios_devices, start_nurture, stop_nurture, AppState,
+    download_ipa, erase_ios_device, list_ios_apps, list_network_interfaces, login_apple_id,
+    lookup_app, lookup_bundle_id, scan_adb_devices, scan_ios_devices, start_nurture, stop_nurture, AppState,
 };
 use ipatool::SharedIpaTool;
 use std::sync::atomic::AtomicBool;
@@ -27,6 +27,7 @@ pub fn run() {
             scan_ios_devices,
             list_ios_apps,
             lookup_bundle_id,
+            erase_ios_device,
             list_network_interfaces,
             start_nurture,
             stop_nurture,

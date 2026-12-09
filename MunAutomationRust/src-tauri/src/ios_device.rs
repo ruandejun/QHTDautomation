@@ -5,8 +5,61 @@ use idevice::installation_proxy::InstallationProxyClient;
 use idevice::lockdown::LockdownClient;
 use idevice::provider::IdeviceProvider;
 use idevice::usbmuxd::{UsbmuxdAddr, UsbmuxdConnection};
-use idevice::IdeviceService;
+use idevice::{Idevice, IdeviceError, IdeviceService};
 use serde::Serialize;
+
+/// Client thủ công cho dịch vụ com.apple.mobile.MCInstall (idevice crate chưa có sẵn).
+/// Dùng đúng giao thức "Erase All Content and Settings" mà Settings app / pymobiledevice3 dùng.
+struct McInstallClient {
+    idevice: Idevice,
+}
+
+impl IdeviceService for McInstallClient {
+    fn service_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("com.apple.mobile.MCInstall")
+    }
+
+    async fn from_stream(idevice: Idevice) -> Result<Self, IdeviceError> {
+        Ok(Self { idevice })
+    }
+}
+
+impl McInstallClient {
+    async fn send_plist(&mut self, value: &plist::Value) -> Result<(), String> {
+        let mut xml = Vec::new();
+        value.to_writer_xml(&mut xml).map_err(|e| e.to_string())?;
+        let len = (xml.len() as u32).to_be_bytes();
+        let mut framed = Vec::with_capacity(4 + xml.len());
+        framed.extend_from_slice(&len);
+        framed.extend_from_slice(&xml);
+        self.idevice.send_raw(&framed).await.map_err(|e| e.to_string())
+    }
+
+    async fn read_plist(&mut self) -> Result<plist::Dictionary, String> {
+        let len_buf = self.idevice.read_raw(4).await.map_err(|e| e.to_string())?;
+        let len = u32::from_be_bytes([len_buf[0], len_buf[1], len_buf[2], len_buf[3]]);
+        let data = self.idevice.read_raw(len as usize).await.map_err(|e| e.to_string())?;
+        plist::from_bytes::<plist::Value>(&data)
+            .ok()
+            .and_then(|v| v.into_dictionary())
+            .ok_or_else(|| "Phản hồi không hợp lệ từ thiết bị.".to_string())
+    }
+
+    /// Gửi lệnh xoá toàn bộ dữ liệu + cài đặt (Erase All Content and Settings).
+    /// Không thể hoàn tác: máy khởi động lại và về trạng thái như xuất xưởng.
+    async fn erase_device(&mut self) -> Result<(), String> {
+        let mut req = plist::Dictionary::new();
+        req.insert("RequestType".into(), "EraseDevice".into());
+        req.insert("PreserveDataPlan".into(), false.into());
+        req.insert("DisallowProximitySetup".into(), false.into());
+        self.send_plist(&plist::Value::Dictionary(req)).await?;
+        let res = self.read_plist().await?;
+        if let Some(err) = res.get("Error").and_then(plist_str) {
+            return Err(err);
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct IosDevice {
@@ -151,6 +204,18 @@ pub async fn list_apps(udid: &str) -> Result<Vec<IosApp>, String> {
 }
 
 /// bundle id -> App Store ID (trackId) qua iTunes lookup.
+/// Xoá toàn bộ dữ liệu + cài đặt của máy có udid (như "Cài đặt > Cài đặt chung > Chuyển hoặc Đặt lại iPhone > Xoá").
+/// Hành động không thể hoàn tác, máy tự khởi động lại và về trạng thái xuất xưởng.
+pub async fn erase_device(udid: &str) -> Result<(), String> {
+    let mut mux = UsbmuxdConnection::default().await.map_err(friendly)?;
+    let dev = mux.get_device(udid).await.map_err(friendly)?;
+    let provider = dev.to_provider(UsbmuxdAddr::default(), "mun-ipa");
+    let mut client = McInstallClient::connect(&provider)
+        .await
+        .map_err(|e| format!("Không mở được dịch vụ cấu hình trên máy: {e}"))?;
+    client.erase_device().await
+}
+
 pub async fn lookup_track_id(bundle_id: &str) -> Result<String, String> {
     let url = format!("https://itunes.apple.com/lookup?bundleId={bundle_id}&entity=software");
     let resp = reqwest::get(url).await.map_err(|e| e.to_string())?;
@@ -188,6 +253,20 @@ mod tests {
                 Err(e) => println!("list_apps lỗi => {e}"),
             }
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "cần Apple Mobile Device Service; chạy: cargo test mcinstall_connects -- --ignored --nocapture"]
+    async fn mcinstall_connects() {
+        // Chỉ xác nhận mở được dịch vụ MCInstall, KHÔNG gửi lệnh EraseDevice (tránh xoá nhầm máy đang cắm).
+        let r = scan_devices().await.expect("scan");
+        let d = r.first().expect("có iPhone cắm");
+        let mut mux = UsbmuxdConnection::default().await.unwrap();
+        let dev = mux.get_device(&d.udid).await.unwrap();
+        let provider = dev.to_provider(UsbmuxdAddr::default(), "t");
+        let client = McInstallClient::connect(&provider).await;
+        println!("MCInstall connect => {:?}", client.is_ok());
+        assert!(client.is_ok());
     }
 
     #[test]
