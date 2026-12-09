@@ -86,6 +86,18 @@ pub fn generate_guid(apple_id: &str) -> String {
 fn plist_from_bytes(bytes: &[u8]) -> Result<Dictionary, String> {
     let start = bytes.windows(6).position(|w| w == b"<plist").unwrap_or(0);
     let slice = if start > 0 { &bytes[start..] } else { bytes };
+    // Apple co the tra ve them du lieu dinh sau tag dong </plist> (vi du nhieu
+    // plist ghep lien nhau trong cung 1 response loi). Cat dung den het </plist>
+    // dau tien de tranh "ExpectedEndOfEventStream" khi parser gap them du lieu
+    // sau khi da doc xong 1 document hoan chinh.
+    const CLOSE_TAG: &[u8] = b"</plist>";
+    let slice = match slice
+        .windows(CLOSE_TAG.len())
+        .position(|w| w == CLOSE_TAG)
+    {
+        Some(end) => &slice[..end + CLOSE_TAG.len()],
+        None => slice,
+    };
     let value = Value::from_reader(Cursor::new(slice))
         .map_err(|e| format!("Khong the giai ma phan hoi tu Apple: {e}"))?;
     match value {
@@ -722,6 +734,19 @@ mod tests {
 
     fn dict_from_xml(xml: &str) -> Dictionary {
         plist_from_bytes(xml.as_bytes()).expect("plist")
+    }
+
+    #[test]
+    fn plist_from_bytes_ignores_trailing_garbage_after_close_tag() {
+        // Mo phong truong hop Apple tra ve them du lieu dinh sau </plist>
+        // (vi du ghep 2 plist lien nhau), truoc day gay loi
+        // "ExpectedEndOfEventStream { found: String }".
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>customerMessage</key><string>ok</string>
+</dict></plist>garbage-text-sau-close-tag"#;
+        let dict = plist_from_bytes(xml.as_bytes()).expect("phai parse duoc, bo qua rac phia sau");
+        assert_eq!(dict_string(&dict, "customerMessage"), Some("ok".to_string()));
     }
 
     #[test]
