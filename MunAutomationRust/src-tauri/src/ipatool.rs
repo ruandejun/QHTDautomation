@@ -16,7 +16,7 @@ use zip::ZipArchive;
 
 const USER_AGENT_CFG: &str = "Configurator/2.17 (Macintosh; OS X 15.2; 24C5089c) AppleWebKit/0620.1.16.11.6";
 const DEFAULT_STOREFRONT: &str = "143441-1,29";
-const AUTH_FALLBACK: &str = "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate";
+const AUTH_FALLBACK: &str = "https://auth.itunes.apple.com/auth/v1/native/fast";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthOutcome {
@@ -119,6 +119,23 @@ async fn post_follow_redirects(
     }
 }
 
+/// Apple yeu cau body dang plist XML (khong phai JSON).
+fn json_to_plist_xml(v: &serde_json::Value) -> String {
+    let mut d = Dictionary::new();
+    if let Some(m) = v.as_object() {
+        for (k, val) in m {
+            let sv = match val {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            d.insert(k.clone(), Value::String(sv));
+        }
+    }
+    let mut buf = Vec::new();
+    let _ = Value::Dictionary(d).to_writer_xml(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 fn plist_from_bytes(bytes: &[u8]) -> Result<Dictionary, String> {
     let start = bytes.windows(6).position(|w| w == b"<plist").unwrap_or(0);
     let slice = if start > 0 { &bytes[start..] } else { bytes };
@@ -134,12 +151,52 @@ fn plist_from_bytes(bytes: &[u8]) -> Result<Dictionary, String> {
         Some(end) => &slice[..end + CLOSE_TAG.len()],
         None => slice,
     };
-    let value = Value::from_reader(Cursor::new(slice))
-        .map_err(|e| format!("Khong the giai ma phan hoi tu Apple: {e}"))?;
+    let value = match Value::from_reader(Cursor::new(slice)) {
+        Ok(v) => v,
+        Err(first_err) => {
+            // Fallback: lay dict goc dau tien (can bang <dict>/</dict>) va parse rieng.
+            let text = String::from_utf8_lossy(slice);
+            match first_root_dict(&text).and_then(|d| {
+                let wrapped = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\">{d}</plist>");
+                Value::from_reader(Cursor::new(wrapped.into_bytes())).ok()
+            }) {
+                Some(v) => v,
+                None => {
+                    let snippet: String = text.chars().take(300).collect();
+                    return Err(format!(
+                        "Khong the giai ma phan hoi tu Apple: {first_err} | noi dung: {snippet}"
+                    ));
+                }
+            }
+        }
+    };
     match value {
         Value::Dictionary(d) => Ok(d),
         other => Err(format!("Phan hoi Apple khong phai dictionary: {other:?}")),
     }
+}
+
+/// Tra ve chuoi `<dict>...</dict>` goc dau tien (dem long nhau).
+fn first_root_dict(text: &str) -> Option<String> {
+    let start = text.find("<dict>")?;
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < text.len() {
+        let rest = &text[i..];
+        if rest.starts_with("<dict>") {
+            depth += 1;
+            i += 6;
+        } else if rest.starts_with("</dict>") {
+            depth -= 1;
+            i += 7;
+            if depth == 0 {
+                return Some(text[start..i].to_string());
+            }
+        } else {
+            i += rest.chars().next()?.len_utf8();
+        }
+    }
+    None
 }
 
 fn value_as_string(v: &Value) -> Option<String> {
@@ -265,6 +322,10 @@ impl IpaTool {
     }
 
     async fn get_bag_endpoint(&self) -> String {
+        // Endpoint bag cu (buy.itunes.../authenticate) nay tra 204 rong; dung endpoint native/fast.
+        if true {
+            return AUTH_FALLBACK.to_string();
+        }
         let url = format!("https://init.itunes.apple.com/bag.xml?guid={}", self.guid);
         let mut headers = Self::configurator_headers();
         headers.insert("Accept", HeaderValue::from_static("application/xml"));
@@ -293,11 +354,8 @@ impl IpaTool {
         else {
             return AUTH_FALLBACK.to_string();
         };
-        if endpoint.ends_with('/') {
-            endpoint
-        } else {
-            format!("{endpoint}/")
-        }
+        // Khong them dau '/' o cuoi: Apple tra 404 cho .../authenticate/
+        endpoint.trim_end_matches('/').to_string()
     }
 
     fn apply_response_headers(&mut self, headers: &HeaderMap) {
@@ -327,8 +385,9 @@ impl IpaTool {
                 "rmp": "0",
                 "why": "signIn",
                 "attempt": attempt.to_string(),
+                "createSession": "true",
             });
-            let compact = serde_json::to_string(&payload).unwrap_or_default();
+            let compact = json_to_plist_xml(&payload);
             let mut headers = Self::configurator_headers();
             headers.insert("Accept", HeaderValue::from_static("*/*"));
             headers.insert(
@@ -454,7 +513,7 @@ impl IpaTool {
         for (k, v) in extra {
             payload[k] = serde_json::Value::String(v);
         }
-        let body = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+        let body = json_to_plist_xml(&payload);
         let mut headers = Self::configurator_headers();
         headers.insert(
             CONTENT_TYPE,
@@ -767,6 +826,13 @@ mod tests {
     }
 
     #[test]
+    fn plist_from_bytes_falls_back_to_first_dict_when_extra_value_inside_plist() {
+        let xml = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>a</key><string>b</string></dict><string>extra</string></plist>";
+        let d = plist_from_bytes(xml.as_bytes()).expect("fallback");
+        assert_eq!(dict_string(&d, "a"), Some("b".to_string()));
+    }
+
+    #[test]
     fn plist_from_bytes_ignores_trailing_garbage_after_close_tag() {
         // Mo phong truong hop Apple tra ve them du lieu dinh sau </plist>
         // (vi du ghep 2 plist lien nhau), truoc day gay loi
@@ -857,6 +923,21 @@ mod tests {
         assert_eq!(entries[24].version, "Build 24");
         assert_eq!(entries[25].version, "Build 25");
         assert_eq!(entries[29].version, "Build 29");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_login_and_versions() {
+        let id = std::env::var("IPA_ID").unwrap();
+        let pw = std::env::var("IPA_PW").unwrap();
+        let mut t = IpaTool::new(id, pw).unwrap();
+        println!("AUTH_URL: {}", t.get_bag_endpoint().await);
+        let r = t.authenticate(None).await;
+        println!("AUTH: {:?}", match &r { AuthOutcome::Success{account_name} => format!("OK {account_name}"), AuthOutcome::Requires2Fa => "2FA".into(), AuthOutcome::Failed(m) => format!("FAIL {m}") });
+        if matches!(r, AuthOutcome::Success{..}) {
+            let v = t.get_version_ids("310633997").await;
+            println!("VERSIONS: {:?}", v.map(|x| x.len()));
+        }
     }
 
     #[tokio::test]
