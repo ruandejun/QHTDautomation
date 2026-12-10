@@ -83,6 +83,42 @@ pub fn generate_guid(apple_id: &str) -> String {
     format!("{default_part}{hash_part}").to_uppercase()
 }
 
+/// POST va tu theo redirect 301/302/303/307/308 bang POST lai (Apple tra 302 sang pod khac;
+/// reqwest mac dinh doi thanh GET nen body rong -> loi "UnexpectedEof").
+async fn post_follow_redirects(
+    client: &Client,
+    mut url: String,
+    headers: HeaderMap,
+    body: String,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let mut hops = 0;
+    loop {
+        let resp = client
+            .post(&url)
+            .headers(headers.clone())
+            .body(body.clone())
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await?;
+        if resp.status().is_redirection() && hops < 5 {
+            if let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            {
+                if let Ok(base) = reqwest::Url::parse(&url) {
+                    if let Ok(next) = base.join(loc) {
+                        url = next.to_string();
+                        hops += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        return Ok(resp);
+    }
+}
+
 fn plist_from_bytes(bytes: &[u8]) -> Result<Dictionary, String> {
     let start = bytes.windows(6).position(|w| w == b"<plist").unwrap_or(0);
     let slice = if start > 0 { &bytes[start..] } else { bytes };
@@ -201,6 +237,7 @@ impl IpaTool {
         let guid = generate_guid(&apple_id);
         let client = Client::builder()
             .cookie_store(true)
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(60))
             .build()
             .map_err(|e| e.to_string())?;
@@ -231,8 +268,7 @@ impl IpaTool {
         let url = format!("https://init.itunes.apple.com/bag.xml?guid={}", self.guid);
         let mut headers = Self::configurator_headers();
         headers.insert("Accept", HeaderValue::from_static("application/xml"));
-        let Ok(resp) = self
-            .client
+        let Ok(resp) = Client::new()
             .get(url)
             .headers(headers)
             .timeout(Duration::from_secs(10))
@@ -300,13 +336,7 @@ impl IpaTool {
                 HeaderValue::from_static("application/x-www-form-urlencoded"),
             );
             let send = |url: String, headers: HeaderMap, body: String, client: Client| async move {
-                client
-                    .post(url)
-                    .headers(headers)
-                    .body(body)
-                    .timeout(Duration::from_secs(15))
-                    .send()
-                    .await
+                post_follow_redirects(&client, url, headers, body).await
             };
             let resp = match send(
                 auth_url.clone(),
@@ -348,6 +378,10 @@ impl IpaTool {
                         continue;
                     }
                 }
+            }
+            if bytes.is_empty() {
+                last_error = "Apple tra ve phan hoi rong khi dang nhap".to_string();
+                continue;
             }
             let dict = match plist_from_bytes(&bytes) {
                 Ok(d) => d,
@@ -429,16 +463,13 @@ impl IpaTool {
         for (k, v) in self.auth_headers.iter() {
             headers.insert(k, v.clone());
         }
-        let resp = self
-            .client
-            .post(url)
-            .headers(headers)
-            .body(body)
-            .timeout(Duration::from_secs(15))
-            .send()
+        let resp = post_follow_redirects(&self.client, url, headers, body)
             .await
             .map_err(|e| e.to_string())?;
         let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+        if bytes.is_empty() {
+            return Err("Apple tra ve phan hoi rong (co the sai Pod/het phien dang nhap, hay dang nhap lai)".into());
+        }
         plist_from_bytes(&bytes)
     }
 
@@ -567,8 +598,7 @@ impl IpaTool {
         temp_zip_path: &Path,
         temp_extract_dir: &Path,
     ) -> Result<(), String> {
-        let bytes = self
-            .client
+        let bytes = Client::new()
             .get(download_url)
             .timeout(Duration::from_secs(60))
             .send()
